@@ -1,0 +1,724 @@
+import 'dotenv/config';
+import express, { type Request, type Response } from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, Type } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const isProduction = process.env.NODE_ENV === 'production';
+
+// Shared Gemini clients initialized at module scope
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+function ensureApiKey(res: Response): boolean {
+  if (!process.env.GEMINI_API_KEY) {
+    res.status(503).json({
+      error: 'Gemini API key is not configured on the server.',
+      code: 'MISSING_API_KEY',
+    });
+    return false;
+  }
+  return true;
+}
+
+function cleanMimeType(mime?: string): string {
+  const raw = String(mime || 'audio/webm').split(';')[0].trim().toLowerCase();
+  if (!raw) return 'audio/webm';
+  return raw;
+}
+
+const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+const RETRY_DELAY_MS = 2000;
+const MAX_PRIMARY_RETRIES = 2;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientOrOverloadedError(err: unknown): boolean {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null
+        ? JSON.stringify(err)
+        : String(err || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('503') ||
+    lower.includes('unavailable') ||
+    lower.includes('overloaded') ||
+    lower.includes('high demand') ||
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('500') ||
+    lower.includes('502') ||
+    lower.includes('504') ||
+    lower.includes('internal') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
+  );
+}
+
+async function generateContentWithRetryFallback(params: {
+  contents: Parameters<typeof ai.models.generateContent>[0]['contents'];
+  config?: Parameters<typeof ai.models.generateContent>[0]['config'];
+}) {
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
+    try {
+      return await ai.models.generateContent({
+        model: PRIMARY_MODEL,
+        contents: params.contents,
+        config: params.config,
+      });
+    } catch (err) {
+      lastError = err;
+      if (!isTransientOrOverloadedError(err)) {
+        throw err;
+      }
+      console.warn(
+        `[${PRIMARY_MODEL}] temporary error on attempt ${attempt + 1}/${MAX_PRIMARY_RETRIES + 1}.`,
+        err instanceof Error ? err.message : err
+      );
+      if (attempt < MAX_PRIMARY_RETRIES) {
+        await sleep(RETRY_DELAY_MS);
+      }
+    }
+  }
+
+  console.warn(
+    `Falling back from ${PRIMARY_MODEL} to ${FALLBACK_MODEL} after ${MAX_PRIMARY_RETRIES + 1} attempts.`
+  );
+  try {
+    return await ai.models.generateContent({
+      model: FALLBACK_MODEL,
+      contents: params.contents,
+      config: params.config,
+    });
+  } catch (fallbackErr) {
+    if (isTransientOrOverloadedError(fallbackErr)) {
+      await sleep(RETRY_DELAY_MS);
+      return await ai.models.generateContent({
+        model: FALLBACK_MODEL,
+        contents: params.contents,
+        config: params.config,
+      });
+    }
+    throw lastError ?? fallbackErr;
+  }
+}
+
+async function generateSpeechWav(
+  text: string,
+  languageName: string,
+  voiceName = 'Kore'
+): Promise<string | null> {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
+    try {
+      const response = await ttsAi.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: trimmed,
+                speechMetadata: {
+                  style: `Clear, calm, empathetic medical communication in ${languageName}`,
+                },
+              },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+      });
+
+      const base64Audio =
+        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      return base64Audio ?? null;
+    } catch (err) {
+      if (isTransientOrOverloadedError(err) && attempt < MAX_PRIMARY_RETRIES) {
+        await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      console.error('Gemini TTS generation warning:', err);
+      return null;
+    }
+  }
+  return null;
+}
+
+function handleGeminiError(res: Response, err: unknown, fallbackMsg: string) {
+  console.error(fallbackMsg, err);
+  const message =
+    err instanceof Error ? err.message : String(err || fallbackMsg);
+  const lower = message.toLowerCase();
+
+  if (isTransientOrOverloadedError(err)) {
+    res.status(503).json({
+      code: 'SERVICE_OVERLOADED',
+      error:
+        'The service is currently experiencing high demand. Please try again in a few moments.',
+    });
+    return;
+  }
+
+  if (lower.includes('403') || lower.includes('permission_denied')) {
+    res.status(403).json({
+      code: 'PERMISSION_DENIED',
+      error: 'Unable to authorize AI request right now. Please try again shortly.',
+    });
+    return;
+  }
+
+  if (lower.includes('400') || lower.includes('invalid_argument')) {
+    res.status(400).json({
+      code: 'INVALID_ARGUMENT',
+      error: 'The submitted recording or image could not be processed. Please try again.',
+    });
+    return;
+  }
+
+  res.status(500).json({
+    code: 'INTERNAL_ERROR',
+    error: 'The service is temporarily unavailable. Please try again in a few moments.',
+  });
+}
+
+async function startServer() {
+  const app = express();
+
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      service: 'global-medical-guide',
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+    });
+  });
+
+  // 1. Live Voice Transcription + Dialect-Aware Medical Translation + TTS
+  app.post('/api/gemini/voice-translate', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const {
+      audioBase64,
+      mimeType,
+      targetLanguage = 'English',
+      sourceLanguageHint = 'Auto-detect (including Iraqi and all Arabic dialects)',
+      uiLanguage = 'English',
+      voiceName = 'Kore',
+    } = req.body ?? {};
+
+    if (!audioBase64 || typeof audioBase64 !== 'string') {
+      res.status(400).json({ error: 'Audio recording data is required.' });
+      return;
+    }
+
+    try {
+      const cleanMime = cleanMimeType(mimeType);
+      const audioPart = {
+        inlineData: {
+          mimeType: cleanMime,
+          data: audioBase64,
+        },
+      };
+
+      const prompt = [
+        'You are a specialist medical interpreter fluent in all world languages and regional dialects—especially Iraqi Arabic (Baghdadi, Basrawi, Mosul, rural dialects), Gulf, Levantine, Egyptian, Maghrebi, Kurdish, Persian, Turkish, Urdu, English, Spanish, French, German, Mandarin, Hindi, and all others.',
+        `Source language hint: ${sourceLanguageHint}.`,
+        `Target translation language: ${targetLanguage}.`,
+        `UI explanation language: ${uiLanguage}.`,
+        'Listen carefully to the audio recording. If the audio is silent or unintelligible, set originalTranscript to empty string and explain briefly in clinicalNote.',
+        'Tasks:',
+        '1. Transcribe accurately what the speaker said in the original language/dialect.',
+        `2. Translate the meaning accurately and naturally into ${targetLanguage} preserving medical symptoms, urgency, dosages, and nuances.`,
+        `3. Provide a concise 1-sentence medical context or clarification note in ${uiLanguage} (e.g., clarifying colloquial symptom terms).`,
+        `4. Suggest 3 practical follow-up questions the patient/doctor should ask next, written in ${uiLanguage}.`,
+      ].join('\n');
+
+      const response = await generateContentWithRetryFallback({
+        contents: { parts: [audioPart, { text: prompt }] },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLanguage: { type: Type.STRING },
+              detectedDialect: { type: Type.STRING },
+              originalTranscript: { type: Type.STRING },
+              translatedText: { type: Type.STRING },
+              clinicalNote: { type: Type.STRING },
+              suggestedQuestions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              'detectedLanguage',
+              'detectedDialect',
+              'originalTranscript',
+              'translatedText',
+              'clinicalNote',
+              'suggestedQuestions',
+            ],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+      const translatedText = String(parsed.translatedText || '').trim();
+      const audioWavBase64 = translatedText
+        ? await generateSpeechWav(translatedText, targetLanguage, voiceName)
+        : null;
+
+      res.json({
+        detectedLanguage: parsed.detectedLanguage || 'Unknown',
+        detectedDialect: parsed.detectedDialect || '',
+        originalTranscript: parsed.originalTranscript || '',
+        translatedText,
+        clinicalNote: parsed.clinicalNote || '',
+        suggestedQuestions: Array.isArray(parsed.suggestedQuestions)
+          ? parsed.suggestedQuestions.slice(0, 3)
+          : [],
+        audioWavBase64,
+      });
+    } catch (err) {
+      handleGeminiError(res, err, 'Voice translation failed');
+    }
+  });
+
+  // 2. Text Translation + Optional TTS
+  app.post('/api/gemini/translate-text', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const {
+      text,
+      targetLanguage = 'English',
+      sourceLanguage = 'Auto-detect',
+      uiLanguage = 'English',
+      generateAudio = true,
+      voiceName = 'Kore',
+    } = req.body ?? {};
+
+    if (!text || typeof text !== 'string') {
+      res.status(400).json({ error: 'Text to translate is required.' });
+      return;
+    }
+
+    try {
+      const response = await generateContentWithRetryFallback({
+        contents: [
+          'You are a precision medical translator supporting every world language and Arabic dialect (including Iraqi Arabic).',
+          `Source language: ${sourceLanguage}. Target language: ${targetLanguage}. UI explanation language: ${uiLanguage}.`,
+          `Input text: """${text}"""`,
+          'Return JSON with detectedLanguage, detectedDialect, translatedText, clinicalNote (brief explanation in UI language), and suggestedQuestions (3 relevant doctor questions in UI language).',
+        ].join('\n'),
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              detectedLanguage: { type: Type.STRING },
+              detectedDialect: { type: Type.STRING },
+              translatedText: { type: Type.STRING },
+              clinicalNote: { type: Type.STRING },
+              suggestedQuestions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: [
+              'detectedLanguage',
+              'detectedDialect',
+              'translatedText',
+              'clinicalNote',
+              'suggestedQuestions',
+            ],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+      const translatedText = String(parsed.translatedText || '').trim();
+      const audioWavBase64 =
+        generateAudio && translatedText
+          ? await generateSpeechWav(translatedText, targetLanguage, voiceName)
+          : null;
+
+      res.json({
+        detectedLanguage: parsed.detectedLanguage || sourceLanguage,
+        detectedDialect: parsed.detectedDialect || '',
+        originalTranscript: text,
+        translatedText,
+        clinicalNote: parsed.clinicalNote || '',
+        suggestedQuestions: Array.isArray(parsed.suggestedQuestions)
+          ? parsed.suggestedQuestions.slice(0, 3)
+          : [],
+        audioWavBase64,
+      });
+    } catch (err) {
+      handleGeminiError(res, err, 'Text translation failed');
+    }
+  });
+
+  // 3. Dedicated Gemini TTS Endpoint
+  app.post('/api/gemini/tts', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const { text, languageName = 'English', voiceName = 'Kore' } = req.body ?? {};
+    if (!text || typeof text !== 'string') {
+      res.status(400).json({ error: 'Text is required for speech generation.' });
+      return;
+    }
+
+    try {
+      const audioWavBase64 = await generateSpeechWav(text, languageName, voiceName);
+      if (!audioWavBase64) {
+        res.status(500).json({ error: 'Unable to synthesize speech audio.' });
+        return;
+      }
+      res.json({ audioWavBase64 });
+    } catch (err) {
+      handleGeminiError(res, err, 'Speech synthesis failed');
+    }
+  });
+
+  // 4. Dynamic Full-App UI Localization to ANY World Language
+  app.post('/api/gemini/translate-ui', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const { targetLanguage, strings } = req.body ?? {};
+    if (!targetLanguage || !strings || typeof strings !== 'object') {
+      res.status(400).json({ error: 'targetLanguage and strings object are required.' });
+      return;
+    }
+
+    try {
+      const entries = Object.entries(strings as Record<string, string>);
+      const keys = entries.map(([k]) => k);
+
+      const response = await generateContentWithRetryFallback({
+        contents: [
+          `Translate every UI label in the following JSON object from English into natural, idiomatic ${targetLanguage} suitable for a clean medical PWA interface.`,
+          'Keep labels concise so buttons stay single-line.',
+          'Also report whether the target language uses right-to-left (RTL) script (isRtl: boolean) and provide the native language name (nativeName).',
+          `Input JSON:\n${JSON.stringify(strings)}`,
+        ].join('\n\n'),
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              nativeName: { type: Type.STRING },
+              isRtl: { type: Type.BOOLEAN },
+              translations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    key: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                  },
+                  required: ['key', 'value'],
+                },
+              },
+            },
+            required: ['nativeName', 'isRtl', 'translations'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+      const translatedMap: Record<string, string> = {};
+      if (Array.isArray(parsed.translations)) {
+        for (const item of parsed.translations) {
+          if (item && typeof item.key === 'string' && typeof item.value === 'string') {
+            translatedMap[item.key] = item.value;
+          }
+        }
+      }
+      for (const k of keys) {
+        if (!translatedMap[k]) {
+          translatedMap[k] = (strings as Record<string, string>)[k];
+        }
+      }
+
+      res.json({
+        nativeName: parsed.nativeName || targetLanguage,
+        isRtl: Boolean(parsed.isRtl),
+        translatedStrings: translatedMap,
+      });
+    } catch (err) {
+      handleGeminiError(res, err, 'UI language translation failed');
+    }
+  });
+
+  // 5. Medical Image Analyzer (Prescription Reader, Multi-Drug Interaction Checker, Lab Tracker)
+  app.post('/api/gemini/analyze-medical-image', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const {
+      images,
+      mode = 'prescription',
+      uiLanguage = 'English',
+      previousLabs = [],
+    } = req.body ?? {};
+
+    if (!Array.isArray(images) || images.length === 0) {
+      res.status(400).json({ error: 'At least one medical image is required.' });
+      return;
+    }
+
+    try {
+      const imageParts = images.slice(0, 6).map((img: { base64: string; mimeType?: string }) => ({
+        inlineData: {
+          mimeType: cleanMimeType(img.mimeType || 'image/jpeg'),
+          data: img.base64,
+        },
+      }));
+
+      const modeInstructions =
+        mode === 'drug-interaction'
+          ? [
+              'MODE: MULTI-DRUG INTERACTION CHECKER.',
+              'Examine all provided medication boxes, bottles, blister packs, or labels.',
+              'Identify every readable medication name and active ingredient.',
+              'Evaluate pairwise or combined drug-drug interactions and classify each finding strictly as:',
+              '- "safe": No significant known interaction (safe together under standard dosing).',
+              '- "caution": Moderate interaction — monitor, separate dosing times, or adjust with clinician guidance.',
+              '- "danger": Major/contraindicated interaction — serious risk, consult doctor or pharmacist immediately before combining.',
+              'Even if only 1 drug is shown, analyze its key safety warnings and return at least 1 card explaining single-drug precautions or interaction check status.',
+            ].join('\n')
+          : mode === 'lab-tracker'
+            ? [
+                'MODE: LAB REPORT ANALYZER & TREND TRACKER.',
+                'Extract all readable biomarkers, measured numeric values, units, and reference ranges.',
+                'Classify status strictly as "normal", "low", or "high".',
+                `Compare against the user's previous saved lab history: ${JSON.stringify(previousLabs).slice(0, 4000)}.`,
+                'For each biomarker, set trend ("improved", "increased", "decreased", "unchanged", or "new") and write a short comparisonNote.',
+              ].join('\n')
+            : [
+                'MODE: PRESCRIPTION & MEDICATION READER.',
+                'Extract every readable medication name, dosage, frequency, duration, intended purpose, and clear patient instructions.',
+                'Include important safety warnings (e.g., take with food, avoid driving, complete antibiotic course).',
+              ].join('\n');
+
+      const prompt = [
+        `You are a careful clinical medical document analyst. Respond completely in ${uiLanguage}.`,
+        'CRITICAL SAFETY RULE: First verify image clarity and legibility.',
+        'If ANY text/numbers needed for safe interpretation are blurry, out of focus, glinting, cropped, too dark, or illegible—DO NOT GUESS OR FABRICATE ANY MEDICATION OR LAB VALUE.',
+        'Instead, set isClearAndReadable = false, leave clinical arrays empty, and give clear instructions in clarityMessage telling the user to retake a sharp, well-lit photo.',
+        modeInstructions,
+        `Also provide 3 practical questions the patient should ask their doctor or pharmacist in suggestedQuestions (in ${uiLanguage}).`,
+      ].join('\n\n');
+
+      const response = await generateContentWithRetryFallback({
+        contents: { parts: [...imageParts, { text: prompt }] },
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              isClearAndReadable: { type: Type.BOOLEAN },
+              clarityMessage: { type: Type.STRING },
+              title: { type: Type.STRING },
+              summary: { type: Type.STRING },
+              medications: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    dosage: { type: Type.STRING },
+                    frequency: { type: Type.STRING },
+                    duration: { type: Type.STRING },
+                    purpose: { type: Type.STRING },
+                    instructions: { type: Type.STRING },
+                  },
+                  required: ['name', 'dosage', 'frequency', 'instructions'],
+                },
+              },
+              identifiedDrugs: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              interactions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    drugs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    severity: { type: Type.STRING },
+                    title: { type: Type.STRING },
+                    explanation: { type: Type.STRING },
+                    recommendation: { type: Type.STRING },
+                  },
+                  required: ['drugs', 'severity', 'title', 'explanation', 'recommendation'],
+                },
+              },
+              labDate: { type: Type.STRING },
+              biomarkers: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    value: { type: Type.STRING },
+                    unit: { type: Type.STRING },
+                    referenceRange: { type: Type.STRING },
+                    status: { type: Type.STRING },
+                    trend: { type: Type.STRING },
+                    comparisonNote: { type: Type.STRING },
+                  },
+                  required: ['name', 'value', 'status', 'trend'],
+                },
+              },
+              warnings: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              suggestedQuestions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+            required: ['isClearAndReadable', 'clarityMessage', 'title', 'summary'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+      res.json(parsed);
+    } catch (err) {
+      handleGeminiError(res, err, 'Medical image analysis failed');
+    }
+  });
+
+  // 6. Smart 3-Question Doctor Visit Preparer
+  app.post('/api/gemini/smart-questions', async (req: Request, res: Response) => {
+    if (!ensureApiKey(res)) return;
+
+    const {
+      symptoms,
+      uiLanguage = 'English',
+      doctorLanguage = 'English',
+      generateAudio = false,
+    } = req.body ?? {};
+
+    if (!symptoms || typeof symptoms !== 'string') {
+      res.status(400).json({ error: 'Symptoms description is required.' });
+      return;
+    }
+
+    try {
+      const response = await generateContentWithRetryFallback({
+        contents: [
+          'You help patients prepare for medical appointments.',
+          `Patient symptoms/context: """${symptoms}"""`,
+          `Generate exactly 3 high-value, focused questions to ask the doctor.`,
+          `Provide each question in ${uiLanguage} (patientQuestion) AND translated into ${doctorLanguage} (doctorQuestion), plus a brief reason why it matters (rationale in ${uiLanguage}).`,
+        ].join('\n'),
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    patientQuestion: { type: Type.STRING },
+                    doctorQuestion: { type: Type.STRING },
+                    rationale: { type: Type.STRING },
+                  },
+                  required: ['patientQuestion', 'doctorQuestion', 'rationale'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
+      const questions = Array.isArray(parsed.questions)
+        ? parsed.questions.slice(0, 3)
+        : [];
+
+      let audioWavBase64: string | null = null;
+      if (generateAudio && questions.length > 0) {
+        const spokenText = questions
+          .map((q: { doctorQuestion: string }, idx: number) => `${idx + 1}. ${q.doctorQuestion}`)
+          .join(' ');
+        audioWavBase64 = await generateSpeechWav(spokenText, doctorLanguage);
+      }
+
+      res.json({ questions, audioWavBase64 });
+    } catch (err) {
+      handleGeminiError(res, err, 'Smart questions generation failed');
+    }
+  });
+
+  if (!isProduction) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('/{*splat}', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Global Medical Guide server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

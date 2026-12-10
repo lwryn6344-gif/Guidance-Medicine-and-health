@@ -1,0 +1,6 @@
+{
+  "name": "Global Medical Guide",
+  "description": "Offline-first medical PWA with live Gemini voice translation across all world languages, prescription and drug interaction scanner, lab tracker, and offline emergency care.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

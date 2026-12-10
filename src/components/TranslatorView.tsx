@@ -1,0 +1,589 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Languages,
+  Send,
+  Volume2,
+  RefreshCw,
+  Trash2,
+  MessageSquarePlus,
+  Loader2,
+  Clock,
+  Info,
+} from 'lucide-react';
+import { WORLD_LANGUAGES, type UIStrings } from '../data/languages';
+import {
+  deleteVoiceHistoryItem,
+  getVoiceHistory,
+  getVoiceQueue,
+  removeVoiceFromQueue,
+  saveVoiceHistory,
+  updateVoiceQueueItem,
+  type QueuedVoiceItem,
+  type VoiceTranslationRecord,
+} from '../lib/db';
+import { blobToBase64 } from '../lib/imageCompression';
+import { formatFriendlyApiError, postGeminiJson } from '../lib/apiClient';
+import { VoiceRecorderCard } from './VoiceRecorderCard';
+
+interface TranslatorViewProps {
+  t: UIStrings;
+  uiLanguageName: string;
+  isOnline: boolean;
+}
+
+interface SmartQuestionItem {
+  patientQuestion: string;
+  doctorQuestion: string;
+  rationale: string;
+}
+
+export const TranslatorView: React.FC<TranslatorViewProps> = ({
+  t,
+  uiLanguageName,
+  isOnline,
+}) => {
+  const [targetLanguage, setTargetLanguage] = useState('Arabic (All Dialects & Iraqi)');
+  const [customTargetLang, setCustomTargetLang] = useState('');
+  const [sourceHint, setSourceHint] = useState(
+    'Auto-detect (All World Languages & Iraqi Arabic)'
+  );
+  const [textInput, setTextInput] = useState('');
+  const [isTranslatingText, setIsTranslatingText] = useState(false);
+  const [activeResult, setActiveResult] = useState<VoiceTranslationRecord | null>(null);
+  const [history, setHistory] = useState<VoiceTranslationRecord[]>([]);
+  const [queue, setQueue] = useState<QueuedVoiceItem[]>([]);
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
+  const [textError, setTextError] = useState<string | null>(null);
+
+  // Smart 3-Question Preparer
+  const [symptomInput, setSymptomInput] = useState('');
+  const [smartQuestions, setSmartQuestions] = useState<SmartQuestionItem[]>([]);
+  const [smartAudioUrl, setSmartAudioUrl] = useState<string | null>(null);
+  const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
+
+  const effectiveTargetLang = customTargetLang.trim() || targetLanguage;
+
+  const loadStoredData = useCallback(async () => {
+    const [hist, q] = await Promise.all([getVoiceHistory(), getVoiceQueue()]);
+    setHistory(hist);
+    setQueue(q);
+    if (hist.length > 0 && !activeResult) {
+      setActiveResult(hist[0]);
+    }
+  }, [activeResult]);
+
+  useEffect(() => {
+    loadStoredData();
+  }, [loadStoredData]);
+
+  const syncOfflineQueue = useCallback(async () => {
+    if (!navigator.onLine || isSyncingQueue) return;
+    const pendingItems = await getVoiceQueue();
+    if (pendingItems.length === 0) return;
+
+    setIsSyncingQueue(true);
+    try {
+      for (const item of pendingItems) {
+        try {
+          await updateVoiceQueueItem({ ...item, status: 'syncing' });
+          const audioBase64 = await blobToBase64(item.audioBlob);
+          const data = await postGeminiJson<{
+            detectedLanguage?: string;
+            detectedDialect?: string;
+            originalTranscript?: string;
+            translatedText?: string;
+            clinicalNote?: string;
+            suggestedQuestions?: string[];
+            audioWavBase64?: string | null;
+          }>(
+            '/api/gemini/voice-translate',
+            {
+              audioBase64,
+              mimeType: item.mimeType,
+              targetLanguage: item.targetLanguage,
+              sourceLanguageHint: item.sourceLanguageHint,
+              uiLanguage: uiLanguageName,
+            },
+            t
+          );
+
+          const record: VoiceTranslationRecord = {
+            id: `vh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            createdAt: Date.now(),
+            speakerRole: item.speakerRole,
+            detectedLanguage: data.detectedLanguage || 'Detected',
+            detectedDialect: data.detectedDialect || '',
+            originalTranscript: data.originalTranscript || '',
+            translatedText: data.translatedText || '',
+            clinicalNote: data.clinicalNote || '',
+            suggestedQuestions: Array.isArray(data.suggestedQuestions)
+              ? data.suggestedQuestions
+              : [],
+            targetLanguage: item.targetLanguage,
+            audioWavBase64: data.audioWavBase64 || null,
+          };
+
+          await saveVoiceHistory(record);
+          await removeVoiceFromQueue(item.id);
+          setActiveResult(record);
+        } catch (err) {
+          await updateVoiceQueueItem({
+            ...item,
+            status: 'failed',
+            error: formatFriendlyApiError(err, t),
+          });
+        }
+      }
+      await loadStoredData();
+    } finally {
+      setIsSyncingQueue(false);
+    }
+  }, [isSyncingQueue, loadStoredData, uiLanguageName]);
+
+  useEffect(() => {
+    if (isOnline && queue.length > 0) {
+      syncOfflineQueue();
+    }
+  }, [isOnline, queue.length, syncOfflineQueue]);
+
+  const handleTextTranslate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!textInput.trim()) return;
+    setTextError(null);
+    setIsTranslatingText(true);
+
+    try {
+      const data = await postGeminiJson<{
+        detectedLanguage?: string;
+        detectedDialect?: string;
+        translatedText?: string;
+        clinicalNote?: string;
+        suggestedQuestions?: string[];
+        audioWavBase64?: string | null;
+      }>(
+        '/api/gemini/translate-text',
+        {
+          text: textInput.trim(),
+          targetLanguage: effectiveTargetLang,
+          sourceLanguage: sourceHint,
+          uiLanguage: uiLanguageName,
+          generateAudio: true,
+        },
+        t
+      );
+
+      const record: VoiceTranslationRecord = {
+        id: `vh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        createdAt: Date.now(),
+        speakerRole: 'translator',
+        detectedLanguage: data.detectedLanguage || 'Text',
+        detectedDialect: data.detectedDialect || '',
+        originalTranscript: textInput.trim(),
+        translatedText: data.translatedText || '',
+        clinicalNote: data.clinicalNote || '',
+        suggestedQuestions: Array.isArray(data.suggestedQuestions)
+          ? data.suggestedQuestions
+          : [],
+        targetLanguage: effectiveTargetLang,
+        audioWavBase64: data.audioWavBase64 || null,
+      };
+      await saveVoiceHistory(record);
+      setActiveResult(record);
+      setTextInput('');
+      await loadStoredData();
+    } catch (err) {
+      setTextError(formatFriendlyApiError(err, t));
+    } finally {
+      setIsTranslatingText(false);
+    }
+  };
+
+  const handleGenerateSmartQuestions = async () => {
+    const context = symptomInput.trim() || activeResult?.originalTranscript || '';
+    if (!context) return;
+
+    setTextError(null);
+    setIsGeneratingQuestions(true);
+    setSmartAudioUrl(null);
+    try {
+      const data = await postGeminiJson<{
+        questions?: SmartQuestionItem[];
+        audioWavBase64?: string | null;
+      }>(
+        '/api/gemini/smart-questions',
+        {
+          symptoms: context,
+          uiLanguage: uiLanguageName,
+          doctorLanguage: effectiveTargetLang,
+          generateAudio: true,
+        },
+        t
+      );
+      setSmartQuestions(Array.isArray(data.questions) ? data.questions : []);
+      if (data.audioWavBase64) {
+        setSmartAudioUrl(`data:audio/wav;base64,${data.audioWavBase64}`);
+      }
+    } catch (err) {
+      setTextError(formatFriendlyApiError(err, t));
+    } finally {
+      setIsGeneratingQuestions(false);
+    }
+  };
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Primary Translator Column */}
+      <div className="lg:col-span-7 space-y-6">
+        <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 sm:p-6 space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+                <Languages className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">{t.navTranslator}</h2>
+                <p className="text-xs text-slate-500">{t.autoDetectAll}</p>
+              </div>
+            </div>
+          </div>
+
+          {/* Language Selectors */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                {t.sourceDialectHint}
+              </label>
+              <select
+                value={sourceHint}
+                onChange={(e) => setSourceHint(e.target.value)}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
+              >
+                <option value="Auto-detect (All World Languages & Iraqi Arabic)">
+                  {t.autoDetectAll}
+                </option>
+                <option value="Iraqi Arabic (Baghdadi / Basrawi / Mosul)">
+                  Iraqi Arabic (العراقية)
+                </option>
+                {WORLD_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.name}>
+                    {lang.name} — {lang.nativeName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 mb-1.5">
+                {t.targetLanguageLabel}
+              </label>
+              <select
+                value={targetLanguage}
+                onChange={(e) => {
+                  setTargetLanguage(e.target.value);
+                  setCustomTargetLang('');
+                }}
+                className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
+              >
+                {WORLD_LANGUAGES.map((lang) => (
+                  <option key={lang.code} value={lang.name}>
+                    {lang.name} — {lang.nativeName}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <input
+            type="text"
+            value={customTargetLang}
+            onChange={(e) => setCustomTargetLang(e.target.value)}
+            placeholder="Or type any world language / dialect (e.g. Turkmen, Berber, Swedish)..."
+            className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-600"
+          />
+
+          {/* Real Voice Recorder */}
+          <VoiceRecorderCard
+            speakerRole="translator"
+            targetLanguage={effectiveTargetLang}
+            sourceLanguageHint={sourceHint}
+            uiLanguage={uiLanguageName}
+            isOnline={isOnline}
+            t={t}
+            onResult={(record) => {
+              setActiveResult(record);
+              loadStoredData();
+            }}
+            onQueuedOffline={loadStoredData}
+          />
+
+          {/* Text Translation Fallback / Quick Input */}
+          <form onSubmit={handleTextTranslate} className="pt-2 border-t border-slate-100 space-y-2.5">
+            <label className="block text-xs font-semibold text-slate-600">
+              {t.orTypeSymptoms}
+            </label>
+            <div className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="text"
+                value={textInput}
+                onChange={(e) => setTextInput(e.target.value)}
+                placeholder="e.g. بطني توجعني كلش وعندي دوخة..."
+                className="flex-1 min-h-[46px] rounded-xl border border-slate-200 px-3.5 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-violet-600"
+              />
+              <button
+                type="submit"
+                disabled={isTranslatingText || !isOnline || !textInput.trim()}
+                className="min-h-[46px] px-5 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                {isTranslatingText ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Send className="w-4 h-4" />
+                )}
+                <span>{t.translateTextBtn}</span>
+              </button>
+            </div>
+            {isTranslatingText && (
+              <div className="flex items-center gap-2 rounded-xl bg-violet-50 border border-violet-200 px-3.5 py-2.5 text-xs font-medium text-violet-900">
+                <Loader2 className="w-4 h-4 text-violet-700 animate-spin shrink-0" />
+                <span>{t.retryingStatus}</span>
+              </div>
+            )}
+            {textError && <p className="text-xs text-rose-600 font-medium">{textError}</p>}
+          </form>
+        </section>
+
+        {/* Active Translation Result */}
+        {activeResult && (
+          <section className="rounded-3xl bg-white border border-violet-200 shadow-sm p-5 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+              <span>
+                {activeResult.detectedLanguage}
+                {activeResult.detectedDialect ? ` · ${activeResult.detectedDialect}` : ''}
+                {' → '}
+                {activeResult.targetLanguage}
+              </span>
+              <span className="font-mono tabular-nums">
+                {new Date(activeResult.createdAt).toLocaleTimeString([], {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </span>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <p className="text-xs font-semibold text-slate-500 mb-1">{t.detectedSpeech}</p>
+                <p className="text-base text-slate-800 bg-slate-50 rounded-2xl p-3.5 border border-slate-100">
+                  {activeResult.originalTranscript || '—'}
+                </p>
+              </div>
+
+              <div>
+                <p className="text-xs font-semibold text-violet-700 mb-1">{t.translatedOutput}</p>
+                <p className="text-lg font-semibold text-slate-950 bg-violet-50/70 rounded-2xl p-4 border border-violet-100">
+                  {activeResult.translatedText}
+                </p>
+              </div>
+
+              {activeResult.audioWavBase64 && (
+                <div className="rounded-2xl bg-sky-50/70 border border-sky-200 p-3 flex items-center gap-3">
+                  <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-semibold text-sky-900 mb-1">{t.listenGeminiAudio}</p>
+                    <audio
+                      controls
+                      src={`data:audio/wav;base64,${activeResult.audioWavBase64}`}
+                      className="w-full h-9"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeResult.clinicalNote && (
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-700">
+                  <span className="font-semibold text-slate-900">{t.clinicalContext}: </span>
+                  {activeResult.clinicalNote}
+                </div>
+              )}
+            </div>
+
+            <p className="text-xs text-slate-500 flex items-start gap-2 pt-2 border-t border-slate-100">
+              <Info className="w-4 h-4 text-violet-600 shrink-0 mt-0.5" />
+              <span>{t.medicalDisclaimer}</span>
+            </p>
+          </section>
+        )}
+      </div>
+
+      {/* Right Column: Smart 3 Questions, Offline Queue, History */}
+      <div className="lg:col-span-5 space-y-6">
+        {/* Smart 3-Question Doctor Preparer */}
+        <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 sm:p-6 space-y-4">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+              <MessageSquarePlus className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-base font-bold text-slate-900">{t.smartQuestionsTitle}</h3>
+              <p className="text-xs text-slate-500">{t.smartQuestionsHint}</p>
+            </div>
+          </div>
+
+          <div className="space-y-2.5">
+            <textarea
+              rows={2}
+              value={symptomInput}
+              onChange={(e) => setSymptomInput(e.target.value)}
+              placeholder={
+                activeResult?.originalTranscript ||
+                'Describe symptoms, medication concerns, or diagnosis...'
+              }
+              className="w-full rounded-xl border border-slate-200 p-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
+            />
+            <button
+              type="button"
+              onClick={handleGenerateSmartQuestions}
+              disabled={
+                isGeneratingQuestions ||
+                !isOnline ||
+                (!symptomInput.trim() && !activeResult?.originalTranscript)
+              }
+              className="w-full min-h-[44px] rounded-xl bg-violet-700 text-white text-sm font-semibold hover:bg-violet-800 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {isGeneratingQuestions && <Loader2 className="w-4 h-4 animate-spin" />}
+              <span>{t.smartQuestionsBtn}</span>
+            </button>
+            {isGeneratingQuestions && (
+              <div className="flex items-center gap-2 rounded-xl bg-violet-50 border border-violet-200 px-3.5 py-2.5 text-xs font-medium text-violet-900">
+                <Loader2 className="w-4 h-4 text-violet-700 animate-spin shrink-0" />
+                <span>{t.retryingStatus}</span>
+              </div>
+            )}
+          </div>
+
+          {smartQuestions.length > 0 && (
+            <div className="space-y-3 pt-2">
+              {smartAudioUrl && (
+                <audio controls src={smartAudioUrl} className="w-full h-9" />
+              )}
+              {smartQuestions.map((q, idx) => (
+                <div
+                  key={idx}
+                  className="rounded-2xl bg-violet-50/60 border border-violet-100 p-3.5 space-y-1"
+                >
+                  <p className="text-sm font-semibold text-slate-900">
+                    {idx + 1}. {q.patientQuestion}
+                  </p>
+                  {q.doctorQuestion !== q.patientQuestion && (
+                    <p className="text-sm font-medium text-violet-800">{q.doctorQuestion}</p>
+                  )}
+                  <p className="text-xs text-slate-500">{q.rationale}</p>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Offline IndexedDB Voice Queue */}
+        {queue.length > 0 && (
+          <section className="rounded-3xl bg-amber-50/70 border border-amber-200 p-5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-bold text-amber-950">
+                  {t.offlineQueueTitle} ({queue.length})
+                </h3>
+                <p className="text-xs text-amber-800">{t.offlineQueueHint}</p>
+              </div>
+              <button
+                type="button"
+                disabled={!isOnline || isSyncingQueue}
+                onClick={syncOfflineQueue}
+                className="min-h-[40px] px-3.5 rounded-xl bg-amber-600 text-white text-xs font-semibold hover:bg-amber-700 disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isSyncingQueue ? 'animate-spin' : ''}`} />
+                <span>{t.syncQueueNow}</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {queue.map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-center justify-between gap-3 rounded-xl bg-white border border-amber-200 px-3 py-2.5 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold text-slate-900 truncate">
+                      → {item.targetLanguage}
+                    </p>
+                    <p className="text-slate-500 font-mono tabular-nums">
+                      {item.durationSec}s · {item.status}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await removeVoiceFromQueue(item.id);
+                      loadStoredData();
+                    }}
+                    className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-500 hover:bg-rose-50 hover:text-rose-600"
+                    aria-label="Delete queued recording"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Recent Saved Voice History (Offline Readable) */}
+        <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 space-y-3">
+          <div className="flex items-center gap-2">
+            <Clock className="w-4 h-4 text-violet-700" />
+            <h3 className="text-sm font-bold text-slate-900">{t.voiceHistoryTitle}</h3>
+          </div>
+
+          {history.length === 0 ? (
+            <p className="text-xs text-slate-500 py-3">
+              No voice translations saved yet. Record or type a phrase to begin.
+            </p>
+          ) : (
+            <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
+              {history.slice(0, 12).map((item) => (
+                <div
+                  key={item.id}
+                  className="flex items-start justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50/70 p-3 hover:border-violet-200 transition"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setActiveResult(item)}
+                    className="flex-1 text-start min-w-0 cursor-pointer"
+                  >
+                    <p className="text-xs font-medium text-violet-700 truncate">
+                      {item.detectedLanguage} → {item.targetLanguage}
+                    </p>
+                    <p className="text-sm font-semibold text-slate-900 truncate mt-0.5">
+                      {item.translatedText}
+                    </p>
+                    <p className="text-xs text-slate-500 truncate">{item.originalTranscript}</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await deleteVoiceHistoryItem(item.id);
+                      loadStoredData();
+                    }}
+                    className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
+                    aria-label="Delete item"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    </div>
+  );
+};
