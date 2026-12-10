@@ -9,6 +9,7 @@ import {
   stopActivePlayback,
   unlockAudioPlayback,
 } from '../lib/audioPlayer';
+import { cleanClinicalNoteText } from '../lib/languageFormat';
 
 interface VoiceRecorderCardProps {
   speakerRole: 'translator' | 'patient' | 'doctor';
@@ -60,6 +61,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
 }) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isRetrying, setIsRetrying] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [offlineSavedBanner, setOfflineSavedBanner] = useState(false);
@@ -75,6 +77,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const blobUrlRef = useRef<string | null>(null);
   const secondsRef = useRef(0);
+  const isProcessingRef = useRef(false);
 
   const cleanupMedia = () => {
     if (timerRef.current) {
@@ -96,12 +99,25 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   };
 
   useEffect(() => {
-    return () => {
+    const resetVoiceState = () => {
       cleanupMedia();
+      stopActivePlayback();
+      setIsRecording(false);
+      setSeconds(0);
+      setErrorMsg(null);
+      setLatestAudioUrl(null);
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
         blobUrlRef.current = null;
       }
+    };
+
+    window.addEventListener('beforeunload', resetVoiceState);
+    window.addEventListener('pagehide', resetVoiceState);
+    return () => {
+      window.removeEventListener('beforeunload', resetVoiceState);
+      window.removeEventListener('pagehide', resetVoiceState);
+      resetVoiceState();
     };
   }, []);
 
@@ -147,7 +163,10 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   };
 
   const processAudioBlob = async (blob: Blob, mimeType: string, durationSec: number) => {
+    if (isProcessingRef.current) return;
+    isProcessingRef.current = true;
     setIsProcessing(true);
+    setIsRetrying(false);
     setErrorMsg(null);
     setOfflineSavedBanner(false);
 
@@ -169,6 +188,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
 
     if (!navigator.onLine || !isOnline) {
       await queueOffline();
+      isProcessingRef.current = false;
       setIsProcessing(false);
       return;
     }
@@ -194,7 +214,10 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
           uiLanguage,
           voiceName,
         },
-        t
+        t,
+        {
+          onRetry: () => setIsRetrying(true),
+        }
       );
 
       const finalTarget = data.resolvedTargetLanguage || targetLanguage;
@@ -206,7 +229,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         detectedDialect: data.detectedDialect || '',
         originalTranscript: data.originalTranscript || '',
         translatedText: data.translatedText || '',
-        clinicalNote: data.clinicalNote || '',
+        clinicalNote: cleanClinicalNoteText(data.clinicalNote || ''),
         suggestedQuestions: Array.isArray(data.suggestedQuestions) ? data.suggestedQuestions : [],
         targetLanguage: finalTarget,
         audioWavBase64: data.audioWavBase64 || null,
@@ -235,6 +258,8 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         setErrorMsg(formatFriendlyApiError(err, t));
       }
     } finally {
+      isProcessingRef.current = false;
+      setIsRetrying(false);
       setIsProcessing(false);
     }
   };
@@ -363,7 +388,11 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
                   <Volume2 className="w-4 h-4 text-violet-600 shrink-0" />
                 )}
                 <span className="truncate">
-                  {isProcessing ? t.retryingStatus : 'Gemini Live Voice · All Languages'}
+                  {isProcessing
+                    ? isRetrying
+                      ? t.retryingRateLimit
+                      : t.retryingStatus
+                    : 'Gemini Live Voice · All Languages'}
                 </span>
               </div>
             )}
@@ -384,7 +413,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
       {isProcessing && (
         <div className="flex items-center gap-2 rounded-xl bg-violet-50 border border-violet-200 px-3.5 py-2.5 text-xs font-medium text-violet-900">
           <Loader2 className="w-4 h-4 text-violet-700 animate-spin shrink-0" />
-          <span>{t.retryingStatus}</span>
+          <span>{isRetrying ? t.retryingRateLimit : t.retryingStatus}</span>
         </div>
       )}
 

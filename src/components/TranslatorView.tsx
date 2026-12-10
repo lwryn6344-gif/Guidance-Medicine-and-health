@@ -9,10 +9,13 @@ import {
   Loader2,
   Clock,
   Info,
+  ArrowRight,
 } from 'lucide-react';
 import { WORLD_LANGUAGES, type UIStrings } from '../data/languages';
 import {
+  clearAllTranslationHistory,
   deleteVoiceHistoryItem,
+  getLocalTranslationHistory,
   getVoiceHistory,
   getVoiceQueue,
   removeVoiceFromQueue,
@@ -29,6 +32,10 @@ import {
   stopActivePlayback,
   unlockAudioPlayback,
 } from '../lib/audioPlayer';
+import {
+  cleanClinicalNoteText,
+  formatLanguagePairDisplay,
+} from '../lib/languageFormat';
 import { VoiceRecorderCard } from './VoiceRecorderCard';
 
 interface TranslatorViewProps {
@@ -48,7 +55,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   uiLanguageName,
   isOnline,
 }) => {
-  const [targetLanguage, setTargetLanguage] = useState('Arabic (All Dialects & Iraqi)');
+  const [targetLanguage, setTargetLanguage] = useState('Arabic (All Dialects)');
   const [customTargetLang, setCustomTargetLang] = useState('');
   const [voiceName, setVoiceName] = useState('Kore');
   const [sourceHint, setSourceHint] = useState(
@@ -56,9 +63,12 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   );
   const [textInput, setTextInput] = useState('');
   const [isTranslatingText, setIsTranslatingText] = useState(false);
+  const [isRetryingText, setIsRetryingText] = useState(false);
   const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
   const [activeResult, setActiveResult] = useState<VoiceTranslationRecord | null>(null);
-  const [history, setHistory] = useState<VoiceTranslationRecord[]>([]);
+  const [history, setHistory] = useState<VoiceTranslationRecord[]>(() =>
+    getLocalTranslationHistory()
+  );
   const [queue, setQueue] = useState<QueuedVoiceItem[]>([]);
   const [isSyncingQueue, setIsSyncingQueue] = useState(false);
   const [textError, setTextError] = useState<string | null>(null);
@@ -73,6 +83,12 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   const resultAudioRef = useRef<HTMLAudioElement | null>(null);
   const smartAudioRef = useRef<HTMLAudioElement | null>(null);
   const smartBlobUrlRef = useRef<string | null>(null);
+  const isSubmittingTextRef = useRef(false);
+  const isGeneratingQuestionsRef = useRef(false);
+
+  const isArabicUi =
+    uiLanguageName.toLowerCase().includes('arabic') ||
+    (typeof document !== 'undefined' && document.documentElement.dir === 'rtl');
 
   const activeAudioBlobUrl = useMemo(() => {
     if (!activeResult?.audioWavBase64) return null;
@@ -109,7 +125,8 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
 
   const QUICK_TARGET_LANGS = [
     { label: 'English', value: 'English' },
-    { label: 'العربية', value: 'Arabic (All Dialects & Iraqi)' },
+    { label: 'العربية', value: 'Arabic (All Dialects)' },
+    { label: 'العراقية', value: 'Iraqi Arabic' },
     { label: 'Español', value: 'Spanish' },
     { label: 'Français', value: 'French' },
     { label: 'Deutsch', value: 'German' },
@@ -120,14 +137,33 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
     { label: '日本語', value: 'Japanese' },
   ];
 
+  // Auto-clear input & active transcription state on exit / refresh / unmount
+  useEffect(() => {
+    const resetActiveInputs = () => {
+      setTextInput('');
+      setSymptomInput('');
+      setActiveResult(null);
+      setSmartQuestions([]);
+      setSmartAudioUrl(null);
+      setTextError(null);
+      stopActivePlayback();
+    };
+
+    window.addEventListener('beforeunload', resetActiveInputs);
+    window.addEventListener('pagehide', resetActiveInputs);
+
+    return () => {
+      window.removeEventListener('beforeunload', resetActiveInputs);
+      window.removeEventListener('pagehide', resetActiveInputs);
+      resetActiveInputs();
+    };
+  }, []);
+
   const loadStoredData = useCallback(async () => {
     const [hist, q] = await Promise.all([getVoiceHistory(), getVoiceQueue()]);
     setHistory(hist);
     setQueue(q);
-    if (hist.length > 0 && !activeResult) {
-      setActiveResult(hist[0]);
-    }
-  }, [activeResult]);
+  }, []);
 
   useEffect(() => {
     loadStoredData();
@@ -172,7 +208,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             detectedDialect: data.detectedDialect || '',
             originalTranscript: data.originalTranscript || '',
             translatedText: data.translatedText || '',
-            clinicalNote: data.clinicalNote || '',
+            clinicalNote: cleanClinicalNoteText(data.clinicalNote || ''),
             suggestedQuestions: Array.isArray(data.suggestedQuestions)
               ? data.suggestedQuestions
               : [],
@@ -205,9 +241,13 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
 
   const handleTextTranslate = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!textInput.trim()) return;
+    const trimmed = textInput.trim();
+    if (!trimmed || isSubmittingTextRef.current || isTranslatingText) return;
+
+    isSubmittingTextRef.current = true;
     unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
     setTextError(null);
+    setIsRetryingText(false);
     setIsTranslatingText(true);
 
     try {
@@ -221,7 +261,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
       }>(
         '/api/gemini/translate-text',
         {
-          text: textInput.trim(),
+          text: trimmed,
           targetLanguage: effectiveTargetLang.startsWith('Auto')
             ? 'English'
             : effectiveTargetLang,
@@ -230,7 +270,10 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
           generateAudio: true,
           voiceName,
         },
-        t
+        t,
+        {
+          onRetry: () => setIsRetryingText(true),
+        }
       );
 
       const record: VoiceTranslationRecord = {
@@ -239,9 +282,9 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
         speakerRole: 'translator',
         detectedLanguage: data.detectedLanguage || 'Text',
         detectedDialect: data.detectedDialect || '',
-        originalTranscript: textInput.trim(),
+        originalTranscript: trimmed,
         translatedText: data.translatedText || '',
-        clinicalNote: data.clinicalNote || '',
+        clinicalNote: cleanClinicalNoteText(data.clinicalNote || ''),
         suggestedQuestions: Array.isArray(data.suggestedQuestions)
           ? data.suggestedQuestions
           : [],
@@ -264,14 +307,17 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
     } catch (err) {
       setTextError(formatFriendlyApiError(err, t));
     } finally {
+      isSubmittingTextRef.current = false;
+      setIsRetryingText(false);
       setIsTranslatingText(false);
     }
   };
 
   const handleGenerateSmartQuestions = async () => {
     const context = symptomInput.trim() || activeResult?.originalTranscript || '';
-    if (!context) return;
+    if (!context || isGeneratingQuestionsRef.current || isGeneratingQuestions) return;
 
+    isGeneratingQuestionsRef.current = true;
     unlockAudioPlayback(smartAudioRef.current || persistentAudioRef.current);
     setTextError(null);
     setIsGeneratingQuestions(true);
@@ -306,6 +352,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
     } catch (err) {
       setTextError(formatFriendlyApiError(err, t));
     } finally {
+      isGeneratingQuestionsRef.current = false;
       setIsGeneratingQuestions(false);
     }
   };
@@ -342,7 +389,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 <option value="Auto-detect (All World Languages & Iraqi Arabic)">
                   {t.autoDetectAll}
                 </option>
-                <option value="Iraqi Arabic (Baghdadi / Basrawi / Mosul)">
+                <option value="Iraqi Arabic">
                   Iraqi Arabic (العراقية)
                 </option>
                 {WORLD_LANGUAGES.map((lang) => (
@@ -367,6 +414,9 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
               >
                 <option value="Auto (Follow Voice Command)">
                   {t.autoFollowVoice}
+                </option>
+                <option value="Iraqi Arabic">
+                  Iraqi Arabic — العربية العراقية
                 </option>
                 {WORLD_LANGUAGES.map((lang) => (
                   <option key={lang.code} value={lang.name}>
@@ -443,13 +493,18 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
           />
 
           {/* Text Translation Fallback / Quick Input */}
-          <form onSubmit={handleTextTranslate} className="pt-2 border-t border-slate-100 space-y-2.5">
+          <form
+            onSubmit={handleTextTranslate}
+            autoComplete="off"
+            className="pt-2 border-t border-slate-100 space-y-2.5"
+          >
             <label className="block text-xs font-semibold text-slate-600">
               {t.orTypeSymptoms}
             </label>
             <div className="flex flex-col sm:flex-row gap-2.5">
               <input
                 type="text"
+                autoComplete="off"
                 value={textInput}
                 onChange={(e) => setTextInput(e.target.value)}
                 placeholder="e.g. بطني توجعني كلش وعندي دوخة..."
@@ -458,7 +513,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
               <button
                 type="submit"
                 disabled={isTranslatingText || !isOnline || !textInput.trim()}
-                className="min-h-[46px] px-5 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
+                className="min-h-[46px] px-5 rounded-xl bg-sky-600 text-white text-sm font-semibold hover:bg-sky-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 {isTranslatingText ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -471,7 +526,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             {isTranslatingText && (
               <div className="flex items-center gap-2 rounded-xl bg-violet-50 border border-violet-200 px-3.5 py-2.5 text-xs font-medium text-violet-900">
                 <Loader2 className="w-4 h-4 text-violet-700 animate-spin shrink-0" />
-                <span>{t.retryingStatus}</span>
+                <span>{isRetryingText ? t.retryingRateLimit : t.retryingStatus}</span>
               </div>
             )}
             {textError && <p className="text-xs text-rose-600 font-medium">{textError}</p>}
@@ -479,15 +534,27 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
         </section>
 
         {/* Active Translation Result */}
-        {activeResult && (
+        {activeResult && (() => {
+          const { sourceLabel, targetLabel } = formatLanguagePairDisplay(
+            activeResult.detectedLanguage,
+            activeResult.detectedDialect,
+            activeResult.targetLanguage,
+            isArabicUi
+          );
+          const cleanNote = cleanClinicalNoteText(activeResult.clinicalNote);
+
+          return (
           <section className="rounded-3xl bg-white border border-violet-200 shadow-sm p-5 sm:p-6 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-              <span>
-                {activeResult.detectedLanguage}
-                {activeResult.detectedDialect ? ` · ${activeResult.detectedDialect}` : ''}
-                {' → '}
-                {activeResult.targetLanguage}
-              </span>
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="font-semibold text-slate-700" dir="auto">
+                  {sourceLabel}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5 text-violet-500 rtl:rotate-180 shrink-0" />
+                <span className="font-semibold text-violet-700" dir="auto">
+                  {targetLabel}
+                </span>
+              </div>
               <span className="font-mono tabular-nums">
                 {new Date(activeResult.createdAt).toLocaleTimeString([], {
                   hour: '2-digit',
@@ -599,10 +666,14 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 )
               )}
 
-              {activeResult.clinicalNote && (
-                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-700">
-                  <span className="font-semibold text-slate-900">{t.clinicalContext}: </span>
-                  {activeResult.clinicalNote}
+              {cleanNote && (
+                <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 space-y-1.5">
+                  <h4 className="text-xs font-bold text-violet-900 border-b border-slate-200/80 pb-1.5">
+                    {t.clinicalContext}
+                  </h4>
+                  <p className="text-sm text-slate-700 leading-relaxed" dir="auto">
+                    {cleanNote}
+                  </p>
                 </div>
               )}
             </div>
@@ -612,7 +683,8 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
               <span>{t.medicalDisclaimer}</span>
             </p>
           </section>
-        )}
+          );
+        })()}
       </div>
 
       {/* Right Column: Smart 3 Questions, Offline Queue, History */}
@@ -743,62 +815,98 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
           </section>
         )}
 
-        {/* Recent Saved Voice History (Offline Readable) */}
+        {/* Recent Saved Voice History (localStorage + IndexedDB) */}
         <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 space-y-3">
-          <div className="flex items-center gap-2">
-            <Clock className="w-4 h-4 text-violet-700" />
-            <h3 className="text-sm font-bold text-slate-900">{t.voiceHistoryTitle}</h3>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Clock className="w-4 h-4 text-violet-700 shrink-0" />
+              <h3 className="text-sm font-bold text-slate-900">{t.voiceHistoryTitle}</h3>
+            </div>
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={async () => {
+                  await clearAllTranslationHistory();
+                  setHistory([]);
+                  setActiveResult(null);
+                  stopActivePlayback();
+                }}
+                className="min-h-[34px] px-2.5 rounded-lg text-xs font-semibold text-rose-600 hover:bg-rose-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.clearHistoryBtn}</span>
+              </button>
+            )}
           </div>
 
           {history.length === 0 ? (
-            <p className="text-xs text-slate-500 py-3">
-              No voice translations saved yet. Record or type a phrase to begin.
-            </p>
+            <p className="text-xs text-slate-500 py-3">{t.historyEmpty}</p>
           ) : (
-            <div className="space-y-2 max-h-[360px] overflow-y-auto pr-1">
-              {history.slice(0, 12).map((item) => (
-                <div
-                  key={item.id}
-                  className="flex items-start justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50/70 p-3 hover:border-violet-200 transition"
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
-                      if (resultAudioRef.current) {
-                        resultAudioRef.current.dataset.audioId = item.id;
-                      }
-                      setActiveResult(item);
-                      if (item.audioWavBase64) {
-                        playWavBase64Immediately(
-                          item.audioWavBase64,
-                          resultAudioRef.current || persistentAudioRef.current
-                        );
-                      }
-                    }}
-                    className="flex-1 text-start min-w-0 cursor-pointer"
+            <div className="space-y-2 max-h-[380px] overflow-y-auto pr-1">
+              {history.slice(0, 20).map((item) => {
+                const pair = formatLanguagePairDisplay(
+                  item.detectedLanguage,
+                  item.detectedDialect,
+                  item.targetLanguage,
+                  isArabicUi
+                );
+                const noteSnippet = cleanClinicalNoteText(item.clinicalNote);
+                return (
+                  <div
+                    key={item.id}
+                    className="flex items-start justify-between gap-2 rounded-2xl border border-slate-100 bg-slate-50/70 p-3 hover:border-violet-200 transition"
                   >
-                    <p className="text-xs font-medium text-violet-700 truncate">
-                      {item.detectedLanguage} → {item.targetLanguage}
-                    </p>
-                    <p className="text-sm font-semibold text-slate-900 truncate mt-0.5">
-                      {item.translatedText}
-                    </p>
-                    <p className="text-xs text-slate-500 truncate">{item.originalTranscript}</p>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      await deleteVoiceHistoryItem(item.id);
-                      loadStoredData();
-                    }}
-                    className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0"
-                    aria-label="Delete item"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
+                        if (resultAudioRef.current) {
+                          resultAudioRef.current.dataset.audioId = item.id;
+                        }
+                        setActiveResult(item);
+                        if (item.audioWavBase64) {
+                          playWavBase64Immediately(
+                            item.audioWavBase64,
+                            resultAudioRef.current || persistentAudioRef.current
+                          );
+                        }
+                      }}
+                      className="flex-1 text-start min-w-0 cursor-pointer space-y-0.5"
+                    >
+                      <div className="flex items-center gap-1 text-xs font-medium text-violet-700 flex-wrap">
+                        <span dir="auto">{pair.sourceLabel}</span>
+                        <ArrowRight className="w-3 h-3 text-violet-500 rtl:rotate-180 shrink-0" />
+                        <span dir="auto">{pair.targetLabel}</span>
+                      </div>
+                      <p className="text-sm font-semibold text-slate-900 truncate" dir="auto">
+                        {item.translatedText}
+                      </p>
+                      <p className="text-xs text-slate-500 truncate" dir="auto">
+                        {item.originalTranscript}
+                      </p>
+                      {noteSnippet && (
+                        <p className="text-[11px] text-slate-600 line-clamp-1 pt-0.5" dir="auto">
+                          {noteSnippet}
+                        </p>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await deleteVoiceHistoryItem(item.id);
+                        if (activeResult?.id === item.id) {
+                          setActiveResult(null);
+                        }
+                        loadStoredData();
+                      }}
+                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 shrink-0 cursor-pointer"
+                      aria-label="Delete item"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>

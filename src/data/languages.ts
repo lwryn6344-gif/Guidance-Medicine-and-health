@@ -7,7 +7,7 @@ export interface WorldLanguage {
 
 export const WORLD_LANGUAGES: WorldLanguage[] = [
   { code: 'en', name: 'English', nativeName: 'English', rtl: false },
-  { code: 'ar', name: 'Arabic (All Dialects & Iraqi)', nativeName: 'العربية (واللهجة العراقية)', rtl: true },
+  { code: 'ar', name: 'Arabic (All Dialects)', nativeName: 'العربية (جميع اللهجات)', rtl: true },
   { code: 'es', name: 'Spanish', nativeName: 'Español', rtl: false },
   { code: 'fr', name: 'French', nativeName: 'Français', rtl: false },
   { code: 'de', name: 'German', nativeName: 'Deutsch', rtl: false },
@@ -89,7 +89,9 @@ export const EN_STRINGS = {
   offlineQueueTitle: 'Offline Voice Queue (IndexedDB)',
   offlineQueueHint: 'Saved offline on this device. Will translate automatically when connection returns.',
   syncQueueNow: 'Sync Now',
-  voiceHistoryTitle: 'Recent Translations',
+  voiceHistoryTitle: 'Translation History',
+  clearHistoryBtn: 'Clear History',
+  historyEmpty: 'No translations saved yet. Record or type a message to begin.',
   splitDoctorSide: 'Doctor Side',
   splitPatientSide: 'Patient Side',
   splitRotateToggle: 'Flip 180° for Face-to-Face',
@@ -126,7 +128,9 @@ export const EN_STRINGS = {
   genericAiError:
     'Unable to complete the request right now. Please try again shortly.',
   retryingStatus:
-    'Processing your request (connecting to backup model if busy)...',
+    'Processing your request (retrying automatically if busy)...',
+  retryingRateLimit:
+    'High demand detected — retrying automatically in 2 seconds...',
   autoFollowVoice: 'Auto (Follow Spoken Language Request)',
   voiceToneLabel: 'Speaker Voice',
   speakVoiceBtn: 'Speak Voice',
@@ -160,19 +164,21 @@ export const AR_STRINGS: UIStrings = {
   targetLanguageLabel: 'الترجمة إلى',
   sourceDialectHint: 'اللغة أو اللهجة المنطوقة',
   autoDetectAll: 'تعرّف تلقائي (جميع اللغات واللهجة العراقية)',
-  orTypeSymptoms: 'أو اكتب الأعراض أو الرسالة للترجمة',
-  translateTextBtn: 'ترجمة ونطق صوتي',
+  orTypeSymptoms: 'أو اكتب الأعراض / الرسالة للترجمة',
+  translateTextBtn: 'ترجمة وتحدث',
   listenGeminiAudio: 'الرد الصوتي من Gemini',
   detectedSpeech: 'النص المسموع',
   translatedOutput: 'الترجمة الدقيقة',
-  clinicalContext: 'التوضيح الطبي',
+  clinicalContext: 'السياق الطبي',
   smartQuestionsTitle: '3 أسئلة ذكية للطبيب',
   smartQuestionsHint: 'اكتب أعراضك لاقتراح أهم 3 أسئلة تطرحها على الطبيب.',
   smartQuestionsBtn: 'تجهيز 3 أسئلة',
   offlineQueueTitle: 'قائمة انتظار الصوت (بدون نت)',
   offlineQueueHint: 'محفوظة محلياً على الهاتف وسيتم تحليلها تلقائياً عند عودة الإنترنت.',
   syncQueueNow: 'مزامنة الآن',
-  voiceHistoryTitle: 'سجل الترجمات الأخيرة',
+  voiceHistoryTitle: 'سجل الترجمات',
+  clearHistoryBtn: 'مسح السجل',
+  historyEmpty: 'لا توجد ترجمات محفوظة في السجل بعد. سجّل صوتك أو اكتب نصاً للبدء.',
   splitDoctorSide: 'جهة الطبيب',
   splitPatientSide: 'جهة المريض',
   splitRotateToggle: 'قلب الشاشة 180° للمقابلة',
@@ -209,7 +215,9 @@ export const AR_STRINGS: UIStrings = {
   genericAiError:
     'تعذر إتمام الطلب حالياً، يرجى المحاولة مرة أخرى بعد قليل.',
   retryingStatus:
-    'جاري المعالجة (يتم التبديل التلقائي للنموذج الاحتياطي عند الضغط)...',
+    'جاري المعالجة (يتم التبديل وإعادة المحاولة تلقائياً عند الضغط)...',
+  retryingRateLimit:
+    'الخدمة تواجه ضغطاً — جاري إعادة المحاولة تلقائياً خلال ثانيتين...',
   autoFollowVoice: 'تلقائي (حسب اللغة التي يطلبها المتحدث)',
   voiceToneLabel: 'صوت المتحدث',
   speakVoiceBtn: 'نطق بالصوت',

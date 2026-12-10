@@ -21,7 +21,7 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
   isOnline,
 }) => {
   const [doctorLanguage, setDoctorLanguage] = useState('English');
-  const [patientLanguage, setPatientLanguage] = useState('Arabic (All Dialects & Iraqi)');
+  const [patientLanguage, setPatientLanguage] = useState('Arabic (All Dialects)');
   const [rotateDoctorPanel, setRotateDoctorPanel] = useState(true);
 
   const [doctorHeardTranslation, setDoctorHeardTranslation] =
@@ -77,6 +77,7 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
               aria-label={t.splitDoctorSide}
               className="min-h-[42px] rounded-xl border border-sky-200 bg-white px-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-sky-600"
             >
+              <option value="Iraqi Arabic">Iraqi Arabic — العربية العراقية</option>
               {WORLD_LANGUAGES.map((l) => (
                 <option key={l.code} value={l.name}>
                   {l.name}
@@ -179,6 +180,7 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
               aria-label={t.splitPatientSide}
               className="min-h-[42px] rounded-xl border border-violet-200 bg-white px-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
             >
+              <option value="Iraqi Arabic">Iraqi Arabic — العربية العراقية</option>
               {WORLD_LANGUAGES.map((l) => (
                 <option key={l.code} value={l.name}>
                   {l.name}

@@ -189,17 +189,93 @@ export async function removeVoiceFromQueue(id: string): Promise<void> {
   await deleteFromStore(STORES.voiceQueue, id);
 }
 
+const LOCAL_HISTORY_KEY = 'medguide_translation_history_v1';
+const MAX_LOCAL_HISTORY_ITEMS = 50;
+
+export function getLocalTranslationHistory(): VoiceTranslationRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_HISTORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as VoiceTranslationRecord[]).sort((a, b) => b.createdAt - a.createdAt);
+  } catch {
+    return [];
+  }
+}
+
+export function saveLocalTranslationHistory(
+  record: VoiceTranslationRecord
+): VoiceTranslationRecord[] {
+  try {
+    const existing = getLocalTranslationHistory().filter((item) => item.id !== record.id);
+    // Store lightweight copy in localStorage without large base64 WAV audio
+    const compactRecord: VoiceTranslationRecord = {
+      ...record,
+      audioWavBase64: null,
+    };
+    const next = [compactRecord, ...existing].slice(0, MAX_LOCAL_HISTORY_ITEMS);
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(next));
+    return next;
+  } catch {
+    return [];
+  }
+}
+
+export function deleteLocalTranslationHistoryItem(id: string): VoiceTranslationRecord[] {
+  try {
+    const next = getLocalTranslationHistory().filter((item) => item.id !== id);
+    localStorage.setItem(LOCAL_HISTORY_KEY, JSON.stringify(next));
+    return next;
+  } catch {
+    return [];
+  }
+}
+
+export async function clearAllTranslationHistory(): Promise<void> {
+  try {
+    localStorage.removeItem(LOCAL_HISTORY_KEY);
+  } catch {
+    // Ignore localStorage removal errors
+  }
+  try {
+    const db = await openDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORES.voiceHistory, 'readwrite');
+      tx.objectStore(STORES.voiceHistory).clear();
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // Ignore IndexedDB clear errors
+  }
+}
+
 // Voice History
 export async function getVoiceHistory(): Promise<VoiceTranslationRecord[]> {
-  const items = await getAllFromStore<VoiceTranslationRecord>(STORES.voiceHistory);
-  return items.sort((a, b) => b.createdAt - a.createdAt);
+  const [idbItems, localItems] = await Promise.all([
+    getAllFromStore<VoiceTranslationRecord>(STORES.voiceHistory),
+    Promise.resolve(getLocalTranslationHistory()),
+  ]);
+
+  const mergedMap = new Map<string, VoiceTranslationRecord>();
+  for (const item of localItems) {
+    mergedMap.set(item.id, item);
+  }
+  for (const item of idbItems) {
+    mergedMap.set(item.id, item);
+  }
+
+  return Array.from(mergedMap.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export async function saveVoiceHistory(record: VoiceTranslationRecord): Promise<void> {
+  saveLocalTranslationHistory(record);
   await putInStore(STORES.voiceHistory, record);
 }
 
 export async function deleteVoiceHistoryItem(id: string): Promise<void> {
+  deleteLocalTranslationHistoryItem(id);
   await deleteFromStore(STORES.voiceHistory, id);
 }
 

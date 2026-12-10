@@ -72,6 +72,10 @@ function isTransientOrOverloadedError(err: unknown): boolean {
     lower.includes('high demand') ||
     lower.includes('429') ||
     lower.includes('resource_exhausted') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('quota') ||
     lower.includes('500') ||
     lower.includes('502') ||
     lower.includes('504') ||
@@ -288,10 +292,12 @@ async function startServer() {
         'Listen carefully to the audio recording. If the audio is silent or unintelligible, set originalTranscript to empty string and explain briefly in clinicalNote.',
         'Tasks:',
         '1. Transcribe accurately what the speaker said in the original language/dialect.',
-        '2. Set resolvedTargetLanguage to the exact target language name in English (e.g., "Spanish", "Arabic", "Turkish", "French", "Japanese").',
-        '3. Translate the core message/symptoms accurately and naturally into resolvedTargetLanguage so it sounds natural when spoken aloud.',
-        `4. Provide a concise 1-sentence context note in ${uiLanguage} (empty string if not needed).`,
-        `5. Suggest 3 practical follow-up questions the user/patient can ask next, written in ${uiLanguage}.`,
+        '2. Set detectedLanguage to ONLY the clean base language name in English (e.g., "Arabic", "English", "Turkish"). Do NOT include the dialect in detectedLanguage.',
+        '3. Set detectedDialect to ONLY the short dialect/region name if applicable (e.g., "Iraqi", "Egyptian", "Levantine", or "" if standard/unclear). NEVER repeat the language name inside detectedDialect.',
+        '4. Set resolvedTargetLanguage to the exact clean target language name in English (e.g., "Iraqi Arabic", "Arabic", "Spanish", "Turkish", "French").',
+        '5. Translate the core message/symptoms accurately and naturally into resolvedTargetLanguage so it sounds natural when spoken aloud.',
+        `6. Provide a concise 1-sentence clinical/communication note in ${uiLanguage} inside clinicalNote WITHOUT prefixing it with "Medical Context:" or "السياق الطبي:" (empty string if not needed).`,
+        `7. Suggest 3 practical follow-up questions the user/patient can ask next, written in ${uiLanguage}.`,
       ].join('\n');
 
       const response = await generateContentWithRetryFallback({
@@ -375,7 +381,7 @@ async function startServer() {
           'You are a precision medical translator supporting every world language and Arabic dialect (including Iraqi Arabic).',
           `Source language: ${sourceLanguage}. Target language: ${targetLanguage}. UI explanation language: ${uiLanguage}.`,
           `Input text: """${text}"""`,
-          'Return JSON with detectedLanguage, detectedDialect, translatedText, clinicalNote (brief explanation in UI language), and suggestedQuestions (3 relevant doctor questions in UI language).',
+          'Return JSON with: detectedLanguage (ONLY the clean base language name like "Arabic" or "English"), detectedDialect (ONLY the short dialect like "Iraqi" or "" without repeating the language name), translatedText, clinicalNote (a brief explanation in the UI language WITHOUT prefixing with "Medical Context:" or "السياق الطبي:"), and suggestedQuestions (3 relevant doctor questions in UI language).',
         ].join('\n'),
         config: {
           responseMimeType: 'application/json',
