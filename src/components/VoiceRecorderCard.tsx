@@ -10,6 +10,7 @@ interface VoiceRecorderCardProps {
   targetLanguage: string;
   sourceLanguageHint: string;
   uiLanguage: string;
+  voiceName?: string;
   isOnline: boolean;
   compact?: boolean;
   t: UIStrings;
@@ -45,6 +46,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   targetLanguage,
   sourceLanguageHint,
   uiLanguage,
+  voiceName = 'Kore',
   isOnline,
   compact = false,
   t,
@@ -166,6 +168,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
       const data = await postGeminiJson<{
         detectedLanguage?: string;
         detectedDialect?: string;
+        resolvedTargetLanguage?: string;
         originalTranscript?: string;
         translatedText?: string;
         clinicalNote?: string;
@@ -179,10 +182,12 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
           targetLanguage,
           sourceLanguageHint,
           uiLanguage,
+          voiceName,
         },
         t
       );
 
+      const finalTarget = data.resolvedTargetLanguage || targetLanguage;
       const record: VoiceTranslationRecord = {
         id: `vh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         createdAt: Date.now(),
@@ -193,7 +198,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         translatedText: data.translatedText || '',
         clinicalNote: data.clinicalNote || '',
         suggestedQuestions: Array.isArray(data.suggestedQuestions) ? data.suggestedQuestions : [],
-        targetLanguage,
+        targetLanguage: finalTarget,
         audioWavBase64: data.audioWavBase64 || null,
       };
 
@@ -369,8 +374,20 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
       )}
 
       {latestAudioUrl && (
-        <div className="flex items-center gap-3 rounded-xl bg-sky-50/80 border border-sky-200 px-3 py-2">
-          <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 rounded-xl bg-sky-50/80 border border-sky-200 px-3 py-2">
+          <button
+            type="button"
+            onClick={() => {
+              if (audioElRef.current) {
+                audioElRef.current.currentTime = 0;
+                audioElRef.current.play().catch(() => undefined);
+              }
+            }}
+            className="min-h-[36px] px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Volume2 className="w-3.5 h-3.5 shrink-0" />
+            <span>{t.speakVoiceBtn}</span>
+          </button>
           <audio
             ref={audioElRef}
             controls

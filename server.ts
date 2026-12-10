@@ -141,28 +141,34 @@ async function generateSpeechWav(
   const trimmed = text.trim();
   if (!trimmed) return null;
 
+  const validVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
+  const safeVoice = validVoices.has(voiceName) ? voiceName : 'Kore';
+
   for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
     try {
+      const part =
+        attempt === 0
+          ? {
+              text: trimmed,
+              speechMetadata: {
+                style: `Native, natural, clear pronunciation in ${languageName}`,
+              },
+            }
+          : { text: trimmed };
+
       const response = await ttsAi.models.generateContent({
         model: 'gemini-3.8-flash-lite-tts',
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text: trimmed,
-                speechMetadata: {
-                  style: `Clear, calm, empathetic medical communication in ${languageName}`,
-                },
-              },
-            ],
+            parts: [part],
           },
         ],
         config: {
           responseModalities: ['AUDIO'],
           speechConfig: {
             voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+              prebuiltVoiceConfig: { voiceName: safeVoice },
             },
           },
         },
@@ -170,10 +176,14 @@ async function generateSpeechWav(
 
       const base64Audio =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      return base64Audio ?? null;
+      if (base64Audio) return base64Audio;
     } catch (err) {
       if (isTransientOrOverloadedError(err) && attempt < MAX_PRIMARY_RETRIES) {
         await sleep(RETRY_DELAY_MS);
+        continue;
+      }
+      if (attempt === 0) {
+        // Retry once without speechMetadata in case a specific script/language prefers plain text input
         continue;
       }
       console.error('Gemini TTS generation warning:', err);
@@ -261,17 +271,23 @@ async function startServer() {
         },
       };
 
+      const isAutoTarget =
+        String(targetLanguage).toLowerCase().startsWith('auto');
+
       const prompt = [
-        'You are a specialist medical interpreter fluent in all world languages and regional dialects—especially Iraqi Arabic (Baghdadi, Basrawi, Mosul, rural dialects), Gulf, Levantine, Egyptian, Maghrebi, Kurdish, Persian, Turkish, Urdu, English, Spanish, French, German, Mandarin, Hindi, and all others.',
+        'You are a specialist multilingual voice interpreter fluent in EVERY world language and regional dialect—especially Iraqi Arabic (Baghdadi, Basrawi, Mosul, rural dialects), Gulf, Levantine, Egyptian, Maghrebi, Kurdish, Persian, Turkish, Urdu, English, Spanish, French, German, Mandarin, Japanese, Korean, Hindi, Russian, Portuguese, Italian, Swahili, and all others.',
         `Source language hint: ${sourceLanguageHint}.`,
-        `Target translation language: ${targetLanguage}.`,
+        isAutoTarget
+          ? 'Target language mode: AUTO FROM USER VOICE. If the speaker asks to translate or speak in a specific language (e.g., "احجيها بالفرنسي", "translate to Turkish", "speak in Spanish"), extract ONLY their actual message/phrase to translate and set resolvedTargetLanguage to that requested language. If they did not specify a target language, translate into English (or Arabic if they spoke English).'
+          : `Target translation language: ${targetLanguage}. If the speaker explicitly asks inside the audio to speak in a different language, honor their spoken request in resolvedTargetLanguage; otherwise use ${targetLanguage}.`,
         `UI explanation language: ${uiLanguage}.`,
         'Listen carefully to the audio recording. If the audio is silent or unintelligible, set originalTranscript to empty string and explain briefly in clinicalNote.',
         'Tasks:',
         '1. Transcribe accurately what the speaker said in the original language/dialect.',
-        `2. Translate the meaning accurately and naturally into ${targetLanguage} preserving medical symptoms, urgency, dosages, and nuances.`,
-        `3. Provide a concise 1-sentence medical context or clarification note in ${uiLanguage} (e.g., clarifying colloquial symptom terms).`,
-        `4. Suggest 3 practical follow-up questions the patient/doctor should ask next, written in ${uiLanguage}.`,
+        '2. Set resolvedTargetLanguage to the exact target language name in English (e.g., "Spanish", "Arabic", "Turkish", "French", "Japanese").',
+        '3. Translate the core message/symptoms accurately and naturally into resolvedTargetLanguage so it sounds natural when spoken aloud.',
+        `4. Provide a concise 1-sentence context note in ${uiLanguage} (empty string if not needed).`,
+        `5. Suggest 3 practical follow-up questions the user/patient can ask next, written in ${uiLanguage}.`,
       ].join('\n');
 
       const response = await generateContentWithRetryFallback({
@@ -283,6 +299,7 @@ async function startServer() {
             properties: {
               detectedLanguage: { type: Type.STRING },
               detectedDialect: { type: Type.STRING },
+              resolvedTargetLanguage: { type: Type.STRING },
               originalTranscript: { type: Type.STRING },
               translatedText: { type: Type.STRING },
               clinicalNote: { type: Type.STRING },
@@ -294,6 +311,7 @@ async function startServer() {
             required: [
               'detectedLanguage',
               'detectedDialect',
+              'resolvedTargetLanguage',
               'originalTranscript',
               'translatedText',
               'clinicalNote',
@@ -305,13 +323,17 @@ async function startServer() {
 
       const parsed = JSON.parse((response.text ?? '{}').trim() || '{}');
       const translatedText = String(parsed.translatedText || '').trim();
+      const resolvedTargetLanguage = String(
+        parsed.resolvedTargetLanguage || (isAutoTarget ? 'English' : targetLanguage)
+      ).trim();
       const audioWavBase64 = translatedText
-        ? await generateSpeechWav(translatedText, targetLanguage, voiceName)
+        ? await generateSpeechWav(translatedText, resolvedTargetLanguage, voiceName)
         : null;
 
       res.json({
         detectedLanguage: parsed.detectedLanguage || 'Unknown',
         detectedDialect: parsed.detectedDialect || '',
+        resolvedTargetLanguage,
         originalTranscript: parsed.originalTranscript || '',
         translatedText,
         clinicalNote: parsed.clinicalNote || '',

@@ -44,11 +44,13 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
 }) => {
   const [targetLanguage, setTargetLanguage] = useState('Arabic (All Dialects & Iraqi)');
   const [customTargetLang, setCustomTargetLang] = useState('');
+  const [voiceName, setVoiceName] = useState('Kore');
   const [sourceHint, setSourceHint] = useState(
     'Auto-detect (All World Languages & Iraqi Arabic)'
   );
   const [textInput, setTextInput] = useState('');
   const [isTranslatingText, setIsTranslatingText] = useState(false);
+  const [isGeneratingAudio, setIsGeneratingAudio] = useState(false);
   const [activeResult, setActiveResult] = useState<VoiceTranslationRecord | null>(null);
   const [history, setHistory] = useState<VoiceTranslationRecord[]>([]);
   const [queue, setQueue] = useState<QueuedVoiceItem[]>([]);
@@ -62,6 +64,19 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
 
   const effectiveTargetLang = customTargetLang.trim() || targetLanguage;
+
+  const QUICK_TARGET_LANGS = [
+    { label: 'English', value: 'English' },
+    { label: 'العربية', value: 'Arabic (All Dialects & Iraqi)' },
+    { label: 'Español', value: 'Spanish' },
+    { label: 'Français', value: 'French' },
+    { label: 'Deutsch', value: 'German' },
+    { label: 'Türkçe', value: 'Turkish' },
+    { label: 'فارسی', value: 'Persian (Farsi)' },
+    { label: 'کوردی', value: 'Kurdish (Sorani / Kurmanji)' },
+    { label: '中文', value: 'Chinese (Mandarin)' },
+    { label: '日本語', value: 'Japanese' },
+  ];
 
   const loadStoredData = useCallback(async () => {
     const [hist, q] = await Promise.all([getVoiceHistory(), getVoiceQueue()]);
@@ -164,10 +179,13 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
         '/api/gemini/translate-text',
         {
           text: textInput.trim(),
-          targetLanguage: effectiveTargetLang,
+          targetLanguage: effectiveTargetLang.startsWith('Auto')
+            ? 'English'
+            : effectiveTargetLang,
           sourceLanguage: sourceHint,
           uiLanguage: uiLanguageName,
           generateAudio: true,
+          voiceName,
         },
         t
       );
@@ -284,6 +302,9 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 }}
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
               >
+                <option value="Auto (Follow Voice Command)">
+                  {t.autoFollowVoice}
+                </option>
                 {WORLD_LANGUAGES.map((lang) => (
                   <option key={lang.code} value={lang.name}>
                     {lang.name} — {lang.nativeName}
@@ -293,13 +314,54 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             </div>
           </div>
 
-          <input
-            type="text"
-            value={customTargetLang}
-            onChange={(e) => setCustomTargetLang(e.target.value)}
-            placeholder="Or type any world language / dialect (e.g. Turkmen, Berber, Swedish)..."
-            className="w-full min-h-[42px] rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-600"
-          />
+          {/* Quick World Language Switch Buttons */}
+          <div className="space-y-1.5">
+            <p className="text-xs font-semibold text-slate-600">{t.quickLanguagesLabel}</p>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_TARGET_LANGS.map((ql) => {
+                const active = !customTargetLang && targetLanguage === ql.value;
+                return (
+                  <button
+                    key={ql.value}
+                    type="button"
+                    onClick={() => {
+                      setTargetLanguage(ql.value);
+                      setCustomTargetLang('');
+                    }}
+                    className={`min-h-[34px] px-3 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
+                      active
+                        ? 'bg-violet-700 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-violet-100 hover:text-violet-900'
+                    }`}
+                  >
+                    {ql.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <input
+              type="text"
+              value={customTargetLang}
+              onChange={(e) => setCustomTargetLang(e.target.value)}
+              placeholder="Or type ANY world language (e.g. Swahili, Italian, Bengali)..."
+              className="sm:col-span-2 min-h-[42px] rounded-xl border border-slate-200 bg-white px-3.5 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-violet-600"
+            />
+            <select
+              value={voiceName}
+              onChange={(e) => setVoiceName(e.target.value)}
+              aria-label={t.voiceToneLabel}
+              className="min-h-[42px] rounded-xl border border-slate-200 bg-slate-50/70 px-3 text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-violet-600"
+            >
+              <option value="Kore">{t.voiceToneLabel}: Kore</option>
+              <option value="Puck">{t.voiceToneLabel}: Puck</option>
+              <option value="Zephyr">{t.voiceToneLabel}: Zephyr</option>
+              <option value="Charon">{t.voiceToneLabel}: Charon</option>
+              <option value="Fenrir">{t.voiceToneLabel}: Fenrir</option>
+            </select>
+          </div>
 
           {/* Real Voice Recorder */}
           <VoiceRecorderCard
@@ -307,6 +369,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             targetLanguage={effectiveTargetLang}
             sourceLanguageHint={sourceHint}
             uiLanguage={uiLanguageName}
+            voiceName={voiceName}
             isOnline={isOnline}
             t={t}
             onResult={(record) => {
@@ -385,7 +448,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 </p>
               </div>
 
-              {activeResult.audioWavBase64 && (
+              {activeResult.audioWavBase64 ? (
                 <div className="rounded-2xl bg-sky-50/70 border border-sky-200 p-3 flex items-center gap-3">
                   <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
                   <div className="flex-1 min-w-0">
@@ -397,6 +460,50 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                     />
                   </div>
                 </div>
+              ) : (
+                isOnline &&
+                activeResult.translatedText && (
+                  <button
+                    type="button"
+                    disabled={isGeneratingAudio}
+                    onClick={async () => {
+                      setIsGeneratingAudio(true);
+                      setTextError(null);
+                      try {
+                        const ttsData = await postGeminiJson<{ audioWavBase64?: string }>(
+                          '/api/gemini/tts',
+                          {
+                            text: activeResult.translatedText,
+                            languageName: activeResult.targetLanguage,
+                            voiceName,
+                          },
+                          t
+                        );
+                        if (ttsData.audioWavBase64) {
+                          const updated = {
+                            ...activeResult,
+                            audioWavBase64: ttsData.audioWavBase64,
+                          };
+                          setActiveResult(updated);
+                          await saveVoiceHistory(updated);
+                          loadStoredData();
+                        }
+                      } catch (err) {
+                        setTextError(formatFriendlyApiError(err, t));
+                      } finally {
+                        setIsGeneratingAudio(false);
+                      }
+                    }}
+                    className="min-h-[42px] px-4 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 disabled:opacity-50 inline-flex items-center gap-2 cursor-pointer"
+                  >
+                    {isGeneratingAudio ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
+                    <span>{t.speakVoiceBtn}</span>
+                  </button>
+                )
               )}
 
               {activeResult.clinicalNote && (

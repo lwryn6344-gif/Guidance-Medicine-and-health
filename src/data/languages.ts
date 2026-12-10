@@ -127,6 +127,10 @@ export const EN_STRINGS = {
     'Unable to complete the request right now. Please try again shortly.',
   retryingStatus:
     'Processing your request (connecting to backup model if busy)...',
+  autoFollowVoice: 'Auto (Follow Spoken Language Request)',
+  voiceToneLabel: 'Speaker Voice',
+  speakVoiceBtn: 'Speak Voice',
+  quickLanguagesLabel: 'Quick World Languages',
   medicalDisclaimer:
     'Medical Notice: This guide assists communication and organization only. It does not replace a licensed physician, pharmacist, or local emergency services.',
 } as const;
@@ -206,6 +210,10 @@ export const AR_STRINGS: UIStrings = {
     'تعذر إتمام الطلب حالياً، يرجى المحاولة مرة أخرى بعد قليل.',
   retryingStatus:
     'جاري المعالجة (يتم التبديل التلقائي للنموذج الاحتياطي عند الضغط)...',
+  autoFollowVoice: 'تلقائي (حسب اللغة التي يطلبها المتحدث)',
+  voiceToneLabel: 'صوت المتحدث',
+  speakVoiceBtn: 'نطق بالصوت',
+  quickLanguagesLabel: 'لغات عالمية سريعة',
   medicalDisclaimer:
     'تنبيه طبي: هذا المساعد أداة توعوية وتنظيمية لدعم التواصل الصحي ولا يغني أبداً عن استشارة الطبيب المختص أو خدمات الطوارئ.',
 };
