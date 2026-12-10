@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Languages,
   Send,
@@ -23,6 +23,12 @@ import {
 } from '../lib/db';
 import { blobToBase64 } from '../lib/imageCompression';
 import { formatFriendlyApiError, postGeminiJson } from '../lib/apiClient';
+import {
+  base64WavToBlobUrl,
+  playWavBase64Immediately,
+  stopActivePlayback,
+  unlockAudioPlayback,
+} from '../lib/audioPlayer';
 import { VoiceRecorderCard } from './VoiceRecorderCard';
 
 interface TranslatorViewProps {
@@ -62,6 +68,42 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   const [smartQuestions, setSmartQuestions] = useState<SmartQuestionItem[]>([]);
   const [smartAudioUrl, setSmartAudioUrl] = useState<string | null>(null);
   const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
+
+  const persistentAudioRef = useRef<HTMLAudioElement | null>(null);
+  const resultAudioRef = useRef<HTMLAudioElement | null>(null);
+  const smartAudioRef = useRef<HTMLAudioElement | null>(null);
+  const smartBlobUrlRef = useRef<string | null>(null);
+
+  const activeAudioBlobUrl = useMemo(() => {
+    if (!activeResult?.audioWavBase64) return null;
+    return base64WavToBlobUrl(activeResult.audioWavBase64);
+  }, [activeResult?.audioWavBase64]);
+
+  useEffect(() => {
+    const el = resultAudioRef.current;
+    if (!el || !activeAudioBlobUrl || !activeResult?.id) return;
+    if (el.dataset.audioId !== activeResult.id) {
+      el.dataset.audioId = activeResult.id;
+      el.src = activeAudioBlobUrl;
+    }
+  }, [activeAudioBlobUrl, activeResult?.id]);
+
+  useEffect(() => {
+    return () => {
+      if (activeAudioBlobUrl) {
+        URL.revokeObjectURL(activeAudioBlobUrl);
+      }
+    };
+  }, [activeAudioBlobUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (smartBlobUrlRef.current) {
+        URL.revokeObjectURL(smartBlobUrlRef.current);
+        smartBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   const effectiveTargetLang = customTargetLang.trim() || targetLanguage;
 
@@ -164,6 +206,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
   const handleTextTranslate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!textInput.trim()) return;
+    unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
     setTextError(null);
     setIsTranslatingText(true);
 
@@ -208,6 +251,15 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
       await saveVoiceHistory(record);
       setActiveResult(record);
       setTextInput('');
+      if (data.audioWavBase64) {
+        if (resultAudioRef.current) {
+          resultAudioRef.current.dataset.audioId = record.id;
+        }
+        await playWavBase64Immediately(
+          data.audioWavBase64,
+          resultAudioRef.current || persistentAudioRef.current
+        );
+      }
       await loadStoredData();
     } catch (err) {
       setTextError(formatFriendlyApiError(err, t));
@@ -220,8 +272,13 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
     const context = symptomInput.trim() || activeResult?.originalTranscript || '';
     if (!context) return;
 
+    unlockAudioPlayback(smartAudioRef.current || persistentAudioRef.current);
     setTextError(null);
     setIsGeneratingQuestions(true);
+    if (smartBlobUrlRef.current) {
+      URL.revokeObjectURL(smartBlobUrlRef.current);
+      smartBlobUrlRef.current = null;
+    }
     setSmartAudioUrl(null);
     try {
       const data = await postGeminiJson<{
@@ -239,7 +296,12 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
       );
       setSmartQuestions(Array.isArray(data.questions) ? data.questions : []);
       if (data.audioWavBase64) {
-        setSmartAudioUrl(`data:audio/wav;base64,${data.audioWavBase64}`);
+        const blobUrl = await playWavBase64Immediately(
+          data.audioWavBase64,
+          smartAudioRef.current || persistentAudioRef.current
+        );
+        smartBlobUrlRef.current = blobUrl;
+        setSmartAudioUrl(blobUrl);
       }
     } catch (err) {
       setTextError(formatFriendlyApiError(err, t));
@@ -250,6 +312,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      <audio ref={persistentAudioRef} playsInline preload="auto" className="hidden" />
       {/* Primary Translator Column */}
       <div className="lg:col-span-7 space-y-6">
         <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 sm:p-6 space-y-5">
@@ -448,14 +511,36 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 </p>
               </div>
 
-              {activeResult.audioWavBase64 ? (
-                <div className="rounded-2xl bg-sky-50/70 border border-sky-200 p-3 flex items-center gap-3">
-                  <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
+              {activeResult.audioWavBase64 && activeAudioBlobUrl ? (
+                <div className="rounded-2xl bg-sky-50/70 border border-sky-200 p-3 flex flex-wrap sm:flex-nowrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
+                      if (activeResult.audioWavBase64) {
+                        playWavBase64Immediately(
+                          activeResult.audioWavBase64,
+                          resultAudioRef.current
+                        );
+                      }
+                    }}
+                    className="min-h-[38px] px-3 rounded-xl bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Volume2 className="w-4 h-4 shrink-0" />
+                    <span>{t.speakVoiceBtn}</span>
+                  </button>
                   <div className="flex-1 min-w-0">
                     <p className="text-xs font-semibold text-sky-900 mb-1">{t.listenGeminiAudio}</p>
                     <audio
+                      ref={resultAudioRef}
                       controls
-                      src={`data:audio/wav;base64,${activeResult.audioWavBase64}`}
+                      playsInline
+                      preload="auto"
+                      onPlay={() => {
+                        if (persistentAudioRef.current && !persistentAudioRef.current.paused) {
+                          stopActivePlayback();
+                        }
+                      }}
                       className="w-full h-9"
                     />
                   </div>
@@ -467,6 +552,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                     type="button"
                     disabled={isGeneratingAudio}
                     onClick={async () => {
+                      unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
                       setIsGeneratingAudio(true);
                       setTextError(null);
                       try {
@@ -484,7 +570,14 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                             ...activeResult,
                             audioWavBase64: ttsData.audioWavBase64,
                           };
+                          if (resultAudioRef.current) {
+                            resultAudioRef.current.dataset.audioId = updated.id;
+                          }
                           setActiveResult(updated);
+                          await playWavBase64Immediately(
+                            ttsData.audioWavBase64,
+                            resultAudioRef.current || persistentAudioRef.current
+                          );
                           await saveVoiceHistory(updated);
                           loadStoredData();
                         }
@@ -568,11 +661,18 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             )}
           </div>
 
+          <div className={smartAudioUrl ? 'pt-1' : 'hidden'}>
+            <audio
+              ref={smartAudioRef}
+              controls
+              playsInline
+              preload="auto"
+              className="w-full h-9"
+            />
+          </div>
+
           {smartQuestions.length > 0 && (
             <div className="space-y-3 pt-2">
-              {smartAudioUrl && (
-                <audio controls src={smartAudioUrl} className="w-full h-9" />
-              )}
               {smartQuestions.map((q, idx) => (
                 <div
                   key={idx}
@@ -663,7 +763,19 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 >
                   <button
                     type="button"
-                    onClick={() => setActiveResult(item)}
+                    onClick={() => {
+                      unlockAudioPlayback(resultAudioRef.current || persistentAudioRef.current);
+                      if (resultAudioRef.current) {
+                        resultAudioRef.current.dataset.audioId = item.id;
+                      }
+                      setActiveResult(item);
+                      if (item.audioWavBase64) {
+                        playWavBase64Immediately(
+                          item.audioWavBase64,
+                          resultAudioRef.current || persistentAudioRef.current
+                        );
+                      }
+                    }}
                     className="flex-1 text-start min-w-0 cursor-pointer"
                   >
                     <p className="text-xs font-medium text-violet-700 truncate">

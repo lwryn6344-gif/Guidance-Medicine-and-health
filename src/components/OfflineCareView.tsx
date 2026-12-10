@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   HeartPulse,
   BookOpen,
@@ -26,6 +26,8 @@ import {
   saveReminder,
   type MedicationReminder,
 } from '../lib/db';
+import { formatFriendlyApiError, postGeminiJson } from '../lib/apiClient';
+import { playWavBase64Immediately, unlockAudioPlayback } from '../lib/audioPlayer';
 
 interface OfflineCareViewProps {
   t: UIStrings;
@@ -70,6 +72,18 @@ export const OfflineCareView: React.FC<OfflineCareViewProps> = ({
   );
   const [ttsAudioUrl, setTtsAudioUrl] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<number | null>(null);
+  const [ttsError, setTtsError] = useState<string | null>(null);
+  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
+  const ttsBlobUrlRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (ttsBlobUrlRef.current) {
+        URL.revokeObjectURL(ttsBlobUrlRef.current);
+        ttsBlobUrlRef.current = null;
+      }
+    };
+  }, []);
 
   // 3. Body Map state
   const [bodyView, setBodyView] = useState<'front' | 'back'>('front');
@@ -163,21 +177,33 @@ export const OfflineCareView: React.FC<OfflineCareViewProps> = ({
 
   const speakWithGemini = async (text: string, langCode: string, id: number) => {
     if (!isOnline) return;
+    unlockAudioPlayback(ttsAudioRef.current);
     setSpeakingId(id);
+    setTtsError(null);
     try {
       const langObj = OFFLINE_LANG_OPTIONS.find((l) => l.code === langCode);
-      const res = await fetch('/api/gemini/tts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+      const data = await postGeminiJson<{ audioWavBase64?: string | null }>(
+        '/api/gemini/tts',
+        {
           text,
           languageName: langObj?.label || 'English',
-        }),
-      });
-      const data = await res.json();
-      if (res.ok && data.audioWavBase64) {
-        setTtsAudioUrl(`data:audio/wav;base64,${data.audioWavBase64}`);
+        },
+        t
+      );
+      if (data.audioWavBase64) {
+        const previousUrl = ttsBlobUrlRef.current;
+        const nextUrl = await playWavBase64Immediately(
+          data.audioWavBase64,
+          ttsAudioRef.current
+        );
+        ttsBlobUrlRef.current = nextUrl;
+        setTtsAudioUrl(nextUrl);
+        if (previousUrl && previousUrl !== nextUrl) {
+          URL.revokeObjectURL(previousUrl);
+        }
       }
+    } catch (err) {
+      setTtsError(formatFriendlyApiError(err, t));
     } finally {
       setSpeakingId(null);
     }
@@ -401,11 +427,24 @@ export const OfflineCareView: React.FC<OfflineCareViewProps> = ({
             ))}
           </div>
 
-          {ttsAudioUrl && (
-            <div className="rounded-2xl bg-sky-50 border border-sky-200 p-3 flex items-center gap-3">
-              <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
-              <audio autoPlay controls src={ttsAudioUrl} className="w-full h-9" />
-            </div>
+          <div
+            className={
+              ttsAudioUrl
+                ? 'rounded-2xl bg-sky-50 border border-sky-200 p-3 flex items-center gap-3'
+                : 'hidden'
+            }
+          >
+            <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
+            <audio
+              ref={ttsAudioRef}
+              controls
+              playsInline
+              preload="auto"
+              className="w-full h-9"
+            />
+          </div>
+          {ttsError && (
+            <p className="text-xs text-rose-600 font-medium">{ttsError}</p>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 max-h-[560px] overflow-y-auto pr-1">

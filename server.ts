@@ -3,7 +3,7 @@ import express, { type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -88,13 +88,17 @@ async function generateContentWithRetryFallback(params: {
   config?: Parameters<typeof ai.models.generateContent>[0]['config'];
 }) {
   let lastError: unknown;
+  const primaryConfig = {
+    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+    ...(params.config || {}),
+  };
 
   for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
     try {
       return await ai.models.generateContent({
         model: PRIMARY_MODEL,
         contents: params.contents,
-        config: params.config,
+        config: primaryConfig,
       });
     } catch (err) {
       lastError = err;
@@ -138,7 +142,7 @@ async function generateSpeechWav(
   languageName: string,
   voiceName = 'Kore'
 ): Promise<string | null> {
-  const trimmed = text.trim();
+  const trimmed = text.replace(/\s+/g, ' ').trim();
   if (!trimmed) return null;
 
   const validVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
@@ -151,7 +155,7 @@ async function generateSpeechWav(
           ? {
               text: trimmed,
               speechMetadata: {
-                style: `Native, natural, clear pronunciation in ${languageName}`,
+                style: `Natural, clear, fluent native speech in ${languageName}`,
               },
             }
           : { text: trimmed };
@@ -178,12 +182,12 @@ async function generateSpeechWav(
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
       if (base64Audio) return base64Audio;
     } catch (err) {
-      if (isTransientOrOverloadedError(err) && attempt < MAX_PRIMARY_RETRIES) {
-        await sleep(RETRY_DELAY_MS);
+      if (attempt === 0 && !isTransientOrOverloadedError(err)) {
+        // Immediate fallback without speechMetadata and zero wait
         continue;
       }
-      if (attempt === 0) {
-        // Retry once without speechMetadata in case a specific script/language prefers plain text input
+      if (isTransientOrOverloadedError(err) && attempt < MAX_PRIMARY_RETRIES) {
+        await sleep(RETRY_DELAY_MS);
         continue;
       }
       console.error('Gemini TTS generation warning:', err);

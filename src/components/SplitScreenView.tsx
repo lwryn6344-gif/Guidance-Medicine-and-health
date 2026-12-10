@@ -1,7 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { RotateCw, Stethoscope, User, Volume2 } from 'lucide-react';
 import { WORLD_LANGUAGES, type UIStrings } from '../data/languages';
 import type { VoiceTranslationRecord } from '../lib/db';
+import {
+  base64WavToBlobUrl,
+  playWavBase64Immediately,
+  unlockAudioPlayback,
+} from '../lib/audioPlayer';
 import { VoiceRecorderCard } from './VoiceRecorderCard';
 
 interface SplitScreenViewProps {
@@ -23,6 +28,31 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
     useState<VoiceTranslationRecord | null>(null);
   const [patientHeardTranslation, setPatientHeardTranslation] =
     useState<VoiceTranslationRecord | null>(null);
+
+  const doctorOutputAudioRef = useRef<HTMLAudioElement | null>(null);
+  const patientOutputAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const doctorAudioBlobUrl = useMemo(() => {
+    if (!doctorHeardTranslation?.audioWavBase64) return null;
+    return base64WavToBlobUrl(doctorHeardTranslation.audioWavBase64);
+  }, [doctorHeardTranslation?.audioWavBase64]);
+
+  const patientAudioBlobUrl = useMemo(() => {
+    if (!patientHeardTranslation?.audioWavBase64) return null;
+    return base64WavToBlobUrl(patientHeardTranslation.audioWavBase64);
+  }, [patientHeardTranslation?.audioWavBase64]);
+
+  useEffect(() => {
+    return () => {
+      if (doctorAudioBlobUrl) URL.revokeObjectURL(doctorAudioBlobUrl);
+    };
+  }, [doctorAudioBlobUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (patientAudioBlobUrl) URL.revokeObjectURL(patientAudioBlobUrl);
+    };
+  }, [patientAudioBlobUrl]);
 
   return (
     <div className="space-y-4 max-w-4xl mx-auto">
@@ -80,12 +110,30 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
                 <p className="text-xs text-slate-500">
                   {doctorHeardTranslation.originalTranscript}
                 </p>
-                {doctorHeardTranslation.audioWavBase64 && (
+                {doctorHeardTranslation.audioWavBase64 && doctorAudioBlobUrl && (
                   <div className="flex items-center gap-2 pt-1">
-                    <Volume2 className="w-4 h-4 text-sky-700 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockAudioPlayback(doctorOutputAudioRef.current);
+                        if (doctorHeardTranslation.audioWavBase64) {
+                          playWavBase64Immediately(
+                            doctorHeardTranslation.audioWavBase64,
+                            doctorOutputAudioRef.current
+                          );
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                      aria-label={t.speakVoiceBtn}
+                    >
+                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                    </button>
                     <audio
+                      ref={doctorOutputAudioRef}
                       controls
-                      src={`data:audio/wav;base64,${doctorHeardTranslation.audioWavBase64}`}
+                      playsInline
+                      preload="auto"
+                      src={doctorAudioBlobUrl}
                       className="w-full h-8"
                     />
                   </div>
@@ -164,12 +212,30 @@ export const SplitScreenView: React.FC<SplitScreenViewProps> = ({
                 <p className="text-xs text-slate-500">
                   {patientHeardTranslation.originalTranscript}
                 </p>
-                {patientHeardTranslation.audioWavBase64 && (
+                {patientHeardTranslation.audioWavBase64 && patientAudioBlobUrl && (
                   <div className="flex items-center gap-2 pt-1">
-                    <Volume2 className="w-4 h-4 text-violet-700 shrink-0" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        unlockAudioPlayback(patientOutputAudioRef.current);
+                        if (patientHeardTranslation.audioWavBase64) {
+                          playWavBase64Immediately(
+                            patientHeardTranslation.audioWavBase64,
+                            patientOutputAudioRef.current
+                          );
+                        }
+                      }}
+                      className="min-h-[34px] px-2.5 rounded-lg bg-violet-700 text-white text-xs font-semibold hover:bg-violet-800 inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                      aria-label={t.speakVoiceBtn}
+                    >
+                      <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                    </button>
                     <audio
+                      ref={patientOutputAudioRef}
                       controls
-                      src={`data:audio/wav;base64,${patientHeardTranslation.audioWavBase64}`}
+                      playsInline
+                      preload="auto"
+                      src={patientAudioBlobUrl}
                       className="w-full h-8"
                     />
                   </div>

@@ -4,6 +4,11 @@ import { blobToBase64 } from '../lib/imageCompression';
 import { addVoiceToQueue, saveVoiceHistory, type VoiceTranslationRecord } from '../lib/db';
 import type { UIStrings } from '../data/languages';
 import { formatFriendlyApiError, postGeminiJson } from '../lib/apiClient';
+import {
+  playWavBase64Immediately,
+  stopActivePlayback,
+  unlockAudioPlayback,
+} from '../lib/audioPlayer';
 
 interface VoiceRecorderCardProps {
   speakerRole: 'translator' | 'patient' | 'doctor';
@@ -68,6 +73,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
   const secondsRef = useRef(0);
 
   const cleanupMedia = () => {
@@ -92,6 +98,10 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   useEffect(() => {
     return () => {
       cleanupMedia();
+      if (blobUrlRef.current) {
+        URL.revokeObjectURL(blobUrlRef.current);
+        blobUrlRef.current = null;
+      }
     };
   }, []);
 
@@ -205,14 +215,16 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
       await saveVoiceHistory(record);
 
       if (data.audioWavBase64) {
-        const audioDataUrl = `data:audio/wav;base64,${data.audioWavBase64}`;
-        setLatestAudioUrl(audioDataUrl);
-        window.setTimeout(() => {
-          if (audioElRef.current) {
-            audioElRef.current.src = audioDataUrl;
-            audioElRef.current.play().catch(() => undefined);
-          }
-        }, 60);
+        const previousBlobUrl = blobUrlRef.current;
+        const nextBlobUrl = await playWavBase64Immediately(
+          data.audioWavBase64,
+          audioElRef.current
+        );
+        blobUrlRef.current = nextBlobUrl;
+        setLatestAudioUrl(nextBlobUrl);
+        if (previousBlobUrl && previousBlobUrl !== nextBlobUrl) {
+          URL.revokeObjectURL(previousBlobUrl);
+        }
       }
 
       onResult(record);
@@ -228,6 +240,8 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   };
 
   const startRecording = async () => {
+    stopActivePlayback();
+    unlockAudioPlayback(audioElRef.current);
     setErrorMsg(null);
     setOfflineSavedBanner(false);
 
@@ -293,6 +307,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   };
 
   const stopRecording = () => {
+    unlockAudioPlayback(audioElRef.current);
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     } else {
@@ -373,29 +388,38 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         </div>
       )}
 
-      {latestAudioUrl && (
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 rounded-xl bg-sky-50/80 border border-sky-200 px-3 py-2">
-          <button
-            type="button"
-            onClick={() => {
-              if (audioElRef.current) {
-                audioElRef.current.currentTime = 0;
-                audioElRef.current.play().catch(() => undefined);
+      <div
+        className={
+          latestAudioUrl
+            ? 'flex flex-wrap sm:flex-nowrap items-center gap-3 rounded-xl bg-sky-50/80 border border-sky-200 px-3 py-2'
+            : 'hidden'
+        }
+      >
+        <button
+          type="button"
+          onClick={() => {
+            unlockAudioPlayback(audioElRef.current);
+            if (audioElRef.current && latestAudioUrl) {
+              if (audioElRef.current.src !== latestAudioUrl) {
+                audioElRef.current.src = latestAudioUrl;
               }
-            }}
-            className="min-h-[36px] px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Volume2 className="w-3.5 h-3.5 shrink-0" />
-            <span>{t.speakVoiceBtn}</span>
-          </button>
-          <audio
-            ref={audioElRef}
-            controls
-            src={latestAudioUrl}
-            className="w-full h-9"
-          />
-        </div>
-      )}
+              audioElRef.current.currentTime = 0;
+              audioElRef.current.play().catch(() => undefined);
+            }
+          }}
+          className="min-h-[36px] px-3 rounded-lg bg-sky-600 text-white text-xs font-semibold hover:bg-sky-700 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Volume2 className="w-3.5 h-3.5 shrink-0" />
+          <span>{t.speakVoiceBtn}</span>
+        </button>
+        <audio
+          ref={audioElRef}
+          controls
+          playsInline
+          preload="auto"
+          className="w-full h-9"
+        />
+      </div>
 
       {offlineSavedBanner && (
         <div className="flex items-center gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-medium text-amber-900">
