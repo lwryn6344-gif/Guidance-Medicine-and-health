@@ -20,7 +20,7 @@ import {
   type UIStrings,
 } from './data/languages';
 import { useOnlineStatus } from './hooks/useOnlineStatus';
-import { getKV, setKV } from './lib/db';
+import { getKV, requestPersistentStorage, setKV } from './lib/db';
 import { formatFriendlyApiError, postGeminiJson } from './lib/apiClient';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { TranslatorView } from './components/TranslatorView';
@@ -68,8 +68,9 @@ export default function App() {
     }
   }, [seniorMode]);
 
-  // Restore saved UI language preference
+  // Restore saved UI language preference & request persistent local storage
   useEffect(() => {
+    requestPersistentStorage();
     const savedCode = localStorage.getItem('medguide_ui_lang');
     if (savedCode && savedCode !== 'en') {
       switchInterfaceLanguage(savedCode);

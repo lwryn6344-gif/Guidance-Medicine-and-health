@@ -189,8 +189,21 @@ export async function removeVoiceFromQueue(id: string): Promise<void> {
   await deleteFromStore(STORES.voiceQueue, id);
 }
 
+export async function requestPersistentStorage(): Promise<void> {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.storage?.persist) {
+      const alreadyPersisted = await navigator.storage.persisted();
+      if (!alreadyPersisted) {
+        await navigator.storage.persist();
+      }
+    }
+  } catch {
+    // Ignore storage persistence errors on unsupported browsers
+  }
+}
+
 const LOCAL_HISTORY_KEY = 'medguide_translation_history_v1';
-const MAX_LOCAL_HISTORY_ITEMS = 50;
+const MAX_LOCAL_HISTORY_ITEMS = 100;
 
 export function getLocalTranslationHistory(): VoiceTranslationRecord[] {
   try {

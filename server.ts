@@ -45,19 +45,59 @@ function ensureApiKey(res: Response): boolean {
 function cleanMimeType(mime?: string): string {
   const raw = String(mime || 'audio/webm').split(';')[0].trim().toLowerCase();
   if (!raw) return 'audio/webm';
+  if (raw === 'audio/x-m4a' || raw === 'audio/m4a') return 'audio/mp4';
+  if (raw === 'audio/wave' || raw === 'audio/x-wav') return 'audio/wav';
   return raw;
 }
 
 const PRIMARY_MODEL = 'gemini-4-hydrogen';
+const SECONDARY_MODEL = 'gemini-3.5-flash';
 const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const RETRY_DELAY_MS = 2000;
 const MAX_PRIMARY_RETRIES = 2;
+const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
+
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelCoolingDown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelQuotaCooldown(model: string): void {
+  modelCooldownUntil.set(model, Date.now() + QUOTA_COOLDOWN_MS);
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isQuotaOrRateLimitError(err: unknown): boolean {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'object' && err !== null
+        ? JSON.stringify(err)
+        : String(err || '');
+  const lower = raw.toLowerCase();
+  return (
+    lower.includes('429') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('exceeded your current quota') ||
+    lower.includes('quota') ||
+    lower.includes('rate limit') ||
+    lower.includes('rate_limit') ||
+    lower.includes('too many requests')
+  );
+}
+
 function isTransientOrOverloadedError(err: unknown): boolean {
+  if (isQuotaOrRateLimitError(err)) return true;
   const raw =
     err instanceof Error
       ? err.message
@@ -70,12 +110,6 @@ function isTransientOrOverloadedError(err: unknown): boolean {
     lower.includes('unavailable') ||
     lower.includes('overloaded') ||
     lower.includes('high demand') ||
-    lower.includes('429') ||
-    lower.includes('resource_exhausted') ||
-    lower.includes('rate limit') ||
-    lower.includes('rate_limit') ||
-    lower.includes('too many requests') ||
-    lower.includes('quota') ||
     lower.includes('500') ||
     lower.includes('502') ||
     lower.includes('504') ||
@@ -97,48 +131,111 @@ async function generateContentWithRetryFallback(params: {
     ...(params.config || {}),
   };
 
-  for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
-    try {
-      return await ai.models.generateContent({
-        model: PRIMARY_MODEL,
-        contents: params.contents,
-        config: primaryConfig,
-      });
-    } catch (err) {
-      lastError = err;
-      if (!isTransientOrOverloadedError(err)) {
-        throw err;
-      }
-      console.warn(
-        `[${PRIMARY_MODEL}] temporary error on attempt ${attempt + 1}/${MAX_PRIMARY_RETRIES + 1}.`,
-        err instanceof Error ? err.message : err
-      );
-      if (attempt < MAX_PRIMARY_RETRIES) {
-        await sleep(RETRY_DELAY_MS);
+  if (!isModelCoolingDown(PRIMARY_MODEL)) {
+    for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model: PRIMARY_MODEL,
+          contents: params.contents,
+          config: primaryConfig,
+        });
+      } catch (err) {
+        lastError = err;
+        if (isQuotaOrRateLimitError(err)) {
+          // Quota/rate limit on primary -> cool down and switch immediately without delay
+          markModelQuotaCooldown(PRIMARY_MODEL);
+          console.warn(`[${PRIMARY_MODEL}] quota/rate-limit hit, switching immediately to fallback.`);
+          break;
+        }
+        if (!isTransientOrOverloadedError(err)) {
+          throw err;
+        }
+        console.warn(
+          `[${PRIMARY_MODEL}] temporary error on attempt ${attempt + 1}/${MAX_PRIMARY_RETRIES + 1}.`,
+          err instanceof Error ? err.message : err
+        );
+        if (attempt < MAX_PRIMARY_RETRIES) {
+          await sleep(RETRY_DELAY_MS);
+        }
       }
     }
   }
 
-  console.warn(
-    `Falling back from ${PRIMARY_MODEL} to ${FALLBACK_MODEL} after ${MAX_PRIMARY_RETRIES + 1} attempts.`
-  );
-  try {
-    return await ai.models.generateContent({
-      model: FALLBACK_MODEL,
-      contents: params.contents,
-      config: params.config,
-    });
-  } catch (fallbackErr) {
-    if (isTransientOrOverloadedError(fallbackErr)) {
-      await sleep(RETRY_DELAY_MS);
+  const fallbackModels = [SECONDARY_MODEL, FALLBACK_MODEL];
+  for (const model of fallbackModels) {
+    if (isModelCoolingDown(model)) continue;
+    try {
       return await ai.models.generateContent({
-        model: FALLBACK_MODEL,
+        model,
         contents: params.contents,
         config: params.config,
       });
+    } catch (err) {
+      lastError = err;
+      if (isQuotaOrRateLimitError(err)) {
+        markModelQuotaCooldown(model);
+        continue;
+      }
+      if (isTransientOrOverloadedError(err)) {
+        await sleep(RETRY_DELAY_MS);
+        try {
+          return await ai.models.generateContent({
+            model,
+            contents: params.contents,
+            config: params.config,
+          });
+        } catch (retryErr) {
+          lastError = retryErr;
+          if (isQuotaOrRateLimitError(retryErr)) {
+            markModelQuotaCooldown(model);
+          }
+          continue;
+        }
+      }
+      throw err;
     }
-    throw lastError ?? fallbackErr;
   }
+
+  throw lastError ?? new Error('All Gemini models are currently busy.');
+}
+
+function pcm16ToWavBuffer(pcmBuffer: Buffer, sampleRate = 24000): Buffer {
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16); // PCM chunk size
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcmBuffer.length, 40);
+
+  return Buffer.concat([header, pcmBuffer]);
+}
+
+function normalizeAudioBase64ToWav(base64Data: string, mimeType?: string): string {
+  const buf = Buffer.from(base64Data, 'base64');
+  // Already a valid RIFF/WAV file
+  if (buf.length >= 12 && buf.subarray(0, 4).toString('ascii') === 'RIFF') {
+    return base64Data;
+  }
+  const lowerMime = String(mimeType || '').toLowerCase();
+  if (lowerMime.includes('l16') || lowerMime.includes('pcm') || !lowerMime.includes('wav')) {
+    const rateMatch = lowerMime.match(/rate=(\d+)/);
+    const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+    return pcm16ToWavBuffer(buf, sampleRate).toString('base64');
+  }
+  return base64Data;
 }
 
 async function generateSpeechWav(
@@ -152,10 +249,20 @@ async function generateSpeechWav(
   const validVoices = new Set(['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr']);
   const safeVoice = validVoices.has(voiceName) ? voiceName : 'Kore';
 
-  for (let attempt = 0; attempt <= MAX_PRIMARY_RETRIES; attempt++) {
-    try {
-      const part =
-        attempt === 0
+  const ttsModels: Array<{ model: string; supportsMetadata: boolean }> = [
+    { model: 'gemini-3.8-flash-lite-tts', supportsMetadata: true },
+    { model: 'gemini-3.8-flash-tts', supportsMetadata: true },
+    { model: 'gemini-2.5-flash-preview-tts', supportsMetadata: false },
+  ];
+
+  for (const entry of ttsModels) {
+    if (isModelCoolingDown(entry.model)) continue;
+
+    const maxAttempts = entry.supportsMetadata ? 2 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        const useMetadata = entry.supportsMetadata && attempt === 0;
+        const part = useMetadata
           ? {
               text: trimmed,
               speechMetadata: {
@@ -164,38 +271,45 @@ async function generateSpeechWav(
             }
           : { text: trimmed };
 
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [part],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: safeVoice },
+        const response = await ttsAi.models.generateContent({
+          model: entry.model,
+          contents: [
+            {
+              role: 'user',
+              parts: [part],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: safeVoice },
+              },
             },
           },
-        },
-      });
+        });
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (base64Audio) return base64Audio;
-    } catch (err) {
-      if (attempt === 0 && !isTransientOrOverloadedError(err)) {
-        // Immediate fallback without speechMetadata and zero wait
-        continue;
+        const inline = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (inline?.data) {
+          return normalizeAudioBase64ToWav(inline.data, inline.mimeType);
+        }
+      } catch (err) {
+        if (isQuotaOrRateLimitError(err)) {
+          markModelQuotaCooldown(entry.model);
+          console.warn(`[${entry.model}] TTS quota/rate-limit hit, trying next TTS model immediately.`);
+          break;
+        }
+        if (entry.supportsMetadata && attempt === 0 && !isTransientOrOverloadedError(err)) {
+          // Retry same model without speechMetadata immediately
+          continue;
+        }
+        if (isTransientOrOverloadedError(err)) {
+          // Move to next TTS model fast
+          break;
+        }
+        console.warn(`[${entry.model}] TTS warning:`, err instanceof Error ? err.message : err);
+        break;
       }
-      if (isTransientOrOverloadedError(err) && attempt < MAX_PRIMARY_RETRIES) {
-        await sleep(RETRY_DELAY_MS);
-        continue;
-      }
-      console.error('Gemini TTS generation warning:', err);
-      return null;
     }
   }
   return null;
@@ -353,6 +467,22 @@ async function startServer() {
         audioWavBase64,
       });
     } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err || '');
+      const lower = msg.toLowerCase();
+      if (lower.includes('400') || lower.includes('invalid_argument')) {
+        res.json({
+          detectedLanguage: 'Auto',
+          detectedDialect: '',
+          resolvedTargetLanguage: targetLanguage,
+          originalTranscript: '',
+          translatedText: '',
+          clinicalNote: '',
+          suggestedQuestions: [],
+          audioWavBase64: null,
+          emptyAudio: true,
+        });
+        return;
+      }
       handleGeminiError(res, err, 'Voice translation failed');
     }
   });

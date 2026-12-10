@@ -10,6 +10,7 @@ import {
   Clock,
   Info,
   ArrowRight,
+  X,
 } from 'lucide-react';
 import { WORLD_LANGUAGES, type UIStrings } from '../data/languages';
 import {
@@ -341,6 +342,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
         t
       );
       setSmartQuestions(Array.isArray(data.questions) ? data.questions : []);
+      setSymptomInput('');
       if (data.audioWavBase64) {
         const blobUrl = await playWavBase64Immediately(
           data.audioWavBase64,
@@ -485,6 +487,9 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
             voiceName={voiceName}
             isOnline={isOnline}
             t={t}
+            onStartRecording={() => {
+              setTextError(null);
+            }}
             onResult={(record) => {
               setActiveResult(record);
               loadStoredData();
@@ -555,12 +560,27 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                   {targetLabel}
                 </span>
               </div>
-              <span className="font-mono tabular-nums">
-                {new Date(activeResult.createdAt).toLocaleTimeString([], {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono tabular-nums">
+                  {new Date(activeResult.createdAt).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveResult(null);
+                    setTextInput('');
+                    setTextError(null);
+                    stopActivePlayback();
+                  }}
+                  className="min-h-[30px] px-2.5 rounded-lg bg-slate-100 text-slate-700 hover:bg-violet-100 hover:text-violet-900 font-semibold inline-flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t.newQuestionBtn}</span>
+                </button>
+              </div>
             </div>
 
             <div className="space-y-3">
@@ -691,19 +711,37 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
       <div className="lg:col-span-5 space-y-6">
         {/* Smart 3-Question Doctor Preparer */}
         <section className="rounded-3xl bg-white border border-violet-100 shadow-sm p-5 sm:p-6 space-y-4">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
-              <MessageSquarePlus className="w-5 h-5" />
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-sky-100 text-sky-700 flex items-center justify-center shrink-0">
+                <MessageSquarePlus className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-base font-bold text-slate-900">{t.smartQuestionsTitle}</h3>
+                <p className="text-xs text-slate-500">{t.smartQuestionsHint}</p>
+              </div>
             </div>
-            <div>
-              <h3 className="text-base font-bold text-slate-900">{t.smartQuestionsTitle}</h3>
-              <p className="text-xs text-slate-500">{t.smartQuestionsHint}</p>
-            </div>
+            {(smartQuestions.length > 0 || symptomInput.trim()) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSymptomInput('');
+                  setSmartQuestions([]);
+                  setSmartAudioUrl(null);
+                  stopActivePlayback();
+                }}
+                className="min-h-[30px] px-2.5 rounded-lg bg-slate-100 text-slate-600 hover:bg-violet-100 hover:text-violet-900 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5 shrink-0" />
+                <span>{t.clearResultBtn}</span>
+              </button>
+            )}
           </div>
 
           <div className="space-y-2.5">
             <textarea
               rows={2}
+              autoComplete="off"
               value={symptomInput}
               onChange={(e) => setSymptomInput(e.target.value)}
               placeholder={
@@ -720,7 +758,7 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
                 !isOnline ||
                 (!symptomInput.trim() && !activeResult?.originalTranscript)
               }
-              className="w-full min-h-[44px] rounded-xl bg-violet-700 text-white text-sm font-semibold hover:bg-violet-800 disabled:opacity-50 flex items-center justify-center gap-2 cursor-pointer"
+              className="w-full min-h-[44px] rounded-xl bg-violet-700 text-white text-sm font-semibold hover:bg-violet-800 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 cursor-pointer"
             >
               {isGeneratingQuestions && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>{t.smartQuestionsBtn}</span>
@@ -820,7 +858,10 @@ export const TranslatorView: React.FC<TranslatorViewProps> = ({
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <Clock className="w-4 h-4 text-violet-700 shrink-0" />
-              <h3 className="text-sm font-bold text-slate-900">{t.voiceHistoryTitle}</h3>
+              <h3 className="text-sm font-bold text-slate-900">
+                {t.voiceHistoryTitle}
+                {history.length > 0 ? ` (${history.length})` : ''}
+              </h3>
             </div>
             {history.length > 0 && (
               <button

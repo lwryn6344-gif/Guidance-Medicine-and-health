@@ -22,6 +22,7 @@ interface VoiceRecorderCardProps {
   t: UIStrings;
   onResult: (record: VoiceTranslationRecord) => void;
   onQueuedOffline: () => void;
+  onStartRecording?: () => void;
 }
 
 function selectSupportedAudioMime(): string {
@@ -58,12 +59,14 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   t,
   onResult,
   onQueuedOffline,
+  onStartRecording,
 }) => {
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isRetrying, setIsRetrying] = useState(false);
   const [seconds, setSeconds] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [infoHint, setInfoHint] = useState<string | null>(null);
   const [offlineSavedBanner, setOfflineSavedBanner] = useState(false);
   const [latestAudioUrl, setLatestAudioUrl] = useState<string | null>(null);
 
@@ -105,6 +108,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
       setIsRecording(false);
       setSeconds(0);
       setErrorMsg(null);
+      setInfoHint(null);
       setLatestAudioUrl(null);
       if (blobUrlRef.current) {
         URL.revokeObjectURL(blobUrlRef.current);
@@ -168,6 +172,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
     setIsProcessing(true);
     setIsRetrying(false);
     setErrorMsg(null);
+    setInfoHint(null);
     setOfflineSavedBanner(false);
 
     const queueOffline = async () => {
@@ -204,6 +209,7 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         clinicalNote?: string;
         suggestedQuestions?: string[];
         audioWavBase64?: string | null;
+        emptyAudio?: boolean;
       }>(
         '/api/gemini/voice-translate',
         {
@@ -219,6 +225,11 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
           onRetry: () => setIsRetrying(true),
         }
       );
+
+      if (data.emptyAudio || (!data.originalTranscript?.trim() && !data.translatedText?.trim())) {
+        setInfoHint(t.noSpeechDetectedHint);
+        return;
+      }
 
       const finalTarget = data.resolvedTargetLanguage || targetLanguage;
       const record: VoiceTranslationRecord = {
@@ -267,35 +278,63 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   const startRecording = async () => {
     stopActivePlayback();
     unlockAudioPlayback(audioElRef.current);
+    onStartRecording?.();
     setErrorMsg(null);
+    setInfoHint(null);
     setOfflineSavedBanner(false);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setErrorMsg('Audio recording is not supported in this browser.');
+      setInfoHint(t.micPermissionDenied);
       return;
     }
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
       streamRef.current = stream;
 
       const mimeType = selectSupportedAudioMime();
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      let recorder: MediaRecorder;
+      try {
+        recorder = mimeType
+          ? new MediaRecorder(stream, { mimeType })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
 
       chunksRef.current = [];
       mediaRecorderRef.current = recorder;
 
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (AudioCtx) {
-        const audioCtx = new AudioCtx();
-        audioCtxRef.current = audioCtx;
-        const source = audioCtx.createMediaStreamSource(stream);
-        const analyser = audioCtx.createAnalyser();
-        analyser.fftSize = 128;
-        source.connect(analyser);
-        drawWaveform(analyser);
+      // Waveform visualization is optional — never abort recording if AudioContext fails
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (AudioCtx) {
+          const audioCtx = new AudioCtx();
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => undefined);
+          }
+          audioCtxRef.current = audioCtx;
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 128;
+          source.connect(analyser);
+          drawWaveform(analyser);
+        }
+      } catch {
+        // Waveform skipped; MediaRecorder continues normally
       }
 
       recorder.ondataavailable = (ev) => {
@@ -310,12 +349,14 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         const recordedSec = Math.max(1, secondsRef.current);
         cleanupMedia();
         setIsRecording(false);
-        if (blob.size > 0) {
+        if (blob.size >= 400) {
           processAudioBlob(blob, finalMime, recordedSec);
+        } else {
+          setInfoHint(t.noSpeechDetectedHint);
         }
       };
 
-      recorder.start(200);
+      recorder.start(250);
       secondsRef.current = 0;
       setSeconds(0);
       setIsRecording(true);
@@ -334,6 +375,11 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
   const stopRecording = () => {
     unlockAudioPlayback(audioElRef.current);
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.requestData();
+      } catch {
+        // Ignore if requestData is unsupported
+      }
       mediaRecorderRef.current.stop();
     } else {
       cleanupMedia();
@@ -454,6 +500,13 @@ export const VoiceRecorderCard: React.FC<VoiceRecorderCardProps> = ({
         <div className="flex items-center gap-2 rounded-xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-medium text-amber-900">
           <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
           <span>Offline: Voice recording saved to IndexedDB queue for auto-translation once online.</span>
+        </div>
+      )}
+
+      {infoHint && (
+        <div className="flex items-center gap-2 rounded-xl bg-violet-50 border border-violet-200 px-3.5 py-2.5 text-xs font-medium text-violet-900">
+          <Volume2 className="w-4 h-4 text-violet-700 shrink-0" />
+          <span>{infoHint}</span>
         </div>
       )}
 
